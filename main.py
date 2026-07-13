@@ -7486,10 +7486,19 @@ def _workstream_review_candidates(data: dict) -> list[dict]:
 
 def _build_final_board_rows(region: str = "Karnataka") -> list[dict]:
     data = _read_workstream_payload()
-    review_rows = [row for row in _workstream_review_candidates(data) if row.get("submitted") and int(row.get("rating") or 0) > 0]
     state = _read_final_ranking_state(region)
     selections = state.get("selections") or {}
     overrides = state.get("overrides") or {}
+
+    # Final Ranking is an explicit shortlist, not an automatic mirror of every
+    # rated NGO. Only NGOs sent from Combined Review should appear here.
+    selected_refs = {str(ref) for ref, selection in selections.items() if isinstance(selection, dict)}
+    review_rows = [
+        row for row in _workstream_review_candidates(data)
+        if row.get("submitted")
+        and int(row.get("rating") or 0) > 0
+        and str(row.get("ngo_ref") or _ranking_ngo_ref(row)) in selected_refs
+    ]
 
     lead_rows = _read_lead_pool(region)
     by_lead_id = {str(r.get("lead_id") or ""): r for r in lead_rows if r.get("lead_id")}

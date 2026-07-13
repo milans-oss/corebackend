@@ -29,6 +29,13 @@ def test_final_output_can_send_to_contact_tracker(tmp_path, monkeypatch):
         }
     })
 
+    selected = main.ranking_final_selection({
+        "region": "Karnataka",
+        "ngo_refs": ["lead_tracker_test"],
+        "final_bucket": "highest_transformation_potential",
+    })
+    assert selected.status_code == 200
+
     res = main.final_send_to_contact_tracker({"region": "Karnataka", "buckets": ["final_shortlist"]})
     assert res.status_code == 200
     rows = main._read_contact_tracker("Karnataka")

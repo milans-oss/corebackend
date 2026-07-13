@@ -117,3 +117,47 @@ def test_human_leads_archive_keeps_old_sent_and_rated_referrals_visible(tmp_path
     assert row["archive_status"] == "Rated"
     assert row["pm_rating"] == 4
     assert row["shortlisting_comment"] == "Uploaded months ago"
+
+
+def test_final_board_contains_only_explicitly_selected_ngos(tmp_path, monkeypatch):
+    _configure_storage(tmp_path, monkeypatch)
+    main._write_workstream_payload({
+        "pms": {
+            "Reviewer A": {
+                "tasks": [
+                    {
+                        "lead_id": "lead-401",
+                        "ngo_name": "Selected Rating Four NGO",
+                        "website": "https://selected.example.org",
+                        "background": "Selected profile",
+                    },
+                    {
+                        "lead_id": "lead-402",
+                        "ngo_name": "Unselected Rating Four NGO",
+                        "website": "https://unselected.example.org",
+                        "background": "Unselected profile",
+                    },
+                ],
+                "responses": {
+                    "0": {"submitted": True, "rank": 4, "reason": "Strong model"},
+                    "1": {"submitted": True, "rank": 4, "reason": "Also strong"},
+                },
+            }
+        }
+    })
+
+    before = _payload(main.ranking_final_board("Karnataka"))
+    assert before["count"] == 0
+
+    selected = _payload(main.ranking_final_selection({
+        "region": "Karnataka",
+        "ngo_refs": ["lead-401"],
+        "final_bucket": "great_ngos",
+    }))
+    assert selected["ok"] is True
+    assert selected["selected_count"] == 1
+
+    board = _payload(main.ranking_final_board("Karnataka"))
+    assert board["count"] == 1
+    assert [row["ngo_ref"] for row in board["rows"]] == ["lead-401"]
+    assert [row["ngo_name"] for row in board["grouped_by_bucket"]["great_ngos"]] == ["Selected Rating Four NGO"]
