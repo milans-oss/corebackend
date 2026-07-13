@@ -314,6 +314,49 @@ async def mutation_auth_middleware(request, call_next):
     return await call_next(request)
 
 
+
+# -----------------------------------------------------------------------------
+# V56 hard CORS guard
+# -----------------------------------------------------------------------------
+# Why this exists:
+# Starlette/FastAPI CORS middleware can miss responses returned early by custom
+# middleware (for example auth/service-role 401/404 responses). Browsers then
+# report those as CORS failures instead of showing the real response. This guard
+# is intentionally added after the other middleware definitions so it runs as the
+# outermost middleware and stamps CORS headers on every response, including early
+# auth failures and OPTIONS preflights.
+def _cors_origin_allowed(origin: str | None) -> bool:
+    if not origin:
+        return False
+    origin_clean = origin.strip().rstrip("/")
+    try:
+        origins = _cors_origins()
+    except Exception:
+        origins = []
+    origins_clean = [str(o).strip().rstrip("/") for o in origins if str(o).strip()]
+    return "*" in origins_clean or origin_clean in origins_clean
+
+
+def _with_force_cors_headers(response: Response, request) -> Response:
+    origin = request.headers.get("origin")
+    if _cors_origin_allowed(origin):
+        origin_clean = origin.strip().rstrip("/")
+        response.headers["Access-Control-Allow-Origin"] = origin_clean
+        response.headers["Vary"] = "Origin"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+        requested_headers = request.headers.get("access-control-request-headers")
+        response.headers["Access-Control-Allow-Headers"] = requested_headers or "authorization,content-type,x-dfp2-admin-token"
+        response.headers["Access-Control-Max-Age"] = "600"
+    return response
+
+
+@app.middleware("http")
+async def force_cors_headers_middleware(request, call_next):
+    if request.method.upper() == "OPTIONS":
+        return _with_force_cors_headers(Response(status_code=200), request)
+    response = await call_next(request)
+    return _with_force_cors_headers(response, request)
+
 def _json(ok: bool, status_code: int = 200, **kwargs):
     payload = {"ok": ok, **kwargs}
     return JSONResponse(status_code=status_code, content=payload)
@@ -6716,6 +6759,94 @@ def workspace_lead_pool(region: str):
     return _json(True, region=region, count=len(rows), rows=rows)
 
 
+@app.get("/workspace/{region}/human-leads/archive")
+def workspace_human_leads_archive(region: str, limit: int = 1000):
+    """Persistent archive of Human Referral rows that reached PM shortlisting.
+
+    It combines Lead Pool memory with old workstream tasks, so a referral remains
+    visible even after it has been assigned, rated, or marked as already rated.
+    """
+    limit = max(1, min(int(limit or 1000), 5000))
+    lead_rows = _read_lead_pool(region)
+    data = _read_workstream_payload()
+
+    ranking_by_lead: dict[str, dict] = {}
+    ranking_by_ref: dict[str, dict] = {}
+    human_tasks: list[dict] = []
+    for row in _workstream_review_candidates(data):
+        source_text = " ".join([
+            str(row.get("source_mix") or ""),
+            str(row.get("referred_by") or ""),
+        ]).lower()
+        item = {
+            "lead_id": row.get("lead_id") or "",
+            "ngo_ref": row.get("ngo_ref") or _ranking_ngo_ref(row),
+            "ngo_name": row.get("ngo_name") or "",
+            "website": row.get("website") or "",
+            "pm_rating": int(row.get("rating") or 0) if row.get("submitted") else "",
+            "pm_comment": row.get("comment") or "",
+            "submitted_at": row.get("submitted_at") or "",
+            "archive_status": "Rated" if row.get("submitted") else "In PM Shortlisting",
+            "source_mix": row.get("source_mix") or "",
+            "referred_by": row.get("referred_by") or "",
+        }
+        if item["lead_id"]:
+            ranking_by_lead[str(item["lead_id"])] = item
+        ranking_by_ref[str(item["ngo_ref"])] = item
+        if "human" in source_text or "referral" in source_text:
+            human_tasks.append(item)
+
+    archived: dict[str, dict] = {}
+    for lead in lead_rows:
+        source_text = " ".join([
+            str(lead.get("source_type") or ""),
+            str(lead.get("source_mix") or ""),
+            str(lead.get("source_tag") or ""),
+        ]).lower()
+        is_human = "human" in source_text or "referral" in source_text or bool(str(lead.get("referred_by") or "").strip())
+        if not is_human:
+            continue
+        ref = _ranking_ngo_ref(lead)
+        ranked = ranking_by_lead.get(str(lead.get("lead_id") or "")) or ranking_by_ref.get(ref) or {}
+        ranking_status = str(lead.get("ranking_status") or "").strip()
+        curation_status = str(lead.get("curation_status") or "").strip().lower()
+        reached_shortlisting = bool(ranked) or ranking_status.lower() not in {"", "not sent", "new"} or curation_status in {"already_rated", "sent_to_ranking", "finalized"}
+        if not reached_shortlisting:
+            continue
+        archive_status = ranked.get("archive_status") or ranking_status or "Sent to PM Shortlisting"
+        row = dict(lead)
+        row.update({
+            "ngo_ref": ref,
+            "archive_status": archive_status,
+            "pm_rating": ranked.get("pm_rating") or "",
+            "pm_comment": ranked.get("pm_comment") or "",
+            "submitted_at": ranked.get("submitted_at") or "",
+            "sent_for_shortlisting_at": lead.get("approved_at") or lead.get("decided_at") or lead.get("updated_at") or "",
+        })
+        archived[ref] = row
+
+    # Backfill referral tasks that pre-date Lead Pool or whose Lead Pool row was
+    # removed. This is the critical part that keeps the old Human Leads visible.
+    for task in human_tasks:
+        ref = str(task.get("ngo_ref") or "")
+        if ref in archived:
+            continue
+        archived[ref] = {
+            **task,
+            "district": "",
+            "source_type": task.get("source_mix") or "Human Referral",
+            "source_tag": "Human Referral",
+            "shortlisting_comment": task.get("pm_comment") or "",
+            "ranking_status": task.get("archive_status") or "In PM Shortlisting",
+            "sent_for_shortlisting_at": task.get("submitted_at") or "",
+            "updated_at": task.get("submitted_at") or "",
+        }
+
+    rows = list(archived.values())
+    rows.sort(key=lambda row: str(row.get("submitted_at") or row.get("sent_for_shortlisting_at") or row.get("updated_at") or row.get("created_at") or ""), reverse=True)
+    return _json(True, region=region, count=len(rows), rows=rows[:limit], truncated=len(rows) > limit)
+
+
 @app.post("/workspace/{region}/lead-pool/import")
 def workspace_import_leads(region: str, payload: dict):
     source_type = str((payload or {}).get("source_type") or "")
@@ -7193,6 +7324,7 @@ def workspace_send_to_ranking(region: str, payload: dict | None = None):
     _undo_snapshot_after("send_to_ranking", f"Sent to PM shortlisting: {new_tasks} task(s)", region, paths, undo_before)
     return _json(True, **batch, data=data)
 
+
 def _rating_to_bucket(rating: int) -> str:
     if rating >= 5:
         return "Final Shortlist"
@@ -7203,72 +7335,437 @@ def _rating_to_bucket(rating: int) -> str:
     return "Reject"
 
 
-@app.get("/ranking/compiled-review")
-def ranking_compiled_review():
-    data = _read_workstream_payload()
-    rows = _workstream_rows(data, only_global=False)
-    grouped = {str(i): [] for i in [5,4,3,2,1]}
-    grouped["pending"] = []
-    pm_counts: dict[str, dict] = {}
+# -----------------------------------------------------------------------------
+# Persistent Final Ranking selections + per-NGO copy overrides (v59/v63)
+# -----------------------------------------------------------------------------
+# This is deliberately a thin persistence layer over the existing PM workstream.
+# Combined Review remains the evidence source; the state below records only:
+#   1) which NGO was explicitly sent forward and to which final tier, and
+#   2) user-edited display text for that NGO in Final Ranking.
+# The original PM responses are never overwritten.
+
+_FINAL_RANKING_LOCK = threading.RLock()
+_FINAL_BUCKETS = {
+    "highest_transformation_potential",
+    "great_ngos",
+    "needs_more_context",
+}
+
+
+def _final_bucket_key(value: str) -> str:
+    raw = re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().lower()).strip("_")
+    aliases = {
+        "final_shortlist": "highest_transformation_potential",
+        "shortlist": "highest_transformation_potential",
+        "highest_transformation_potential": "highest_transformation_potential",
+        "high_transformation_potential": "highest_transformation_potential",
+        "transformation_potential": "highest_transformation_potential",
+        "strong_maybe": "great_ngos",
+        "great_ngos": "great_ngos",
+        "great_ngo": "great_ngos",
+        "maybe": "great_ngos",
+        "needs_follow_up": "needs_more_context",
+        "needs_followup": "needs_more_context",
+        "needs_more_context": "needs_more_context",
+        "worth_a_closer_look": "needs_more_context",
+        "hold": "needs_more_context",
+        "reject": "needs_more_context",
+        "rejected": "needs_more_context",
+    }
+    return aliases.get(raw, "needs_more_context")
+
+
+def _final_bucket_from_rating(rating: int) -> str:
+    if rating >= 5:
+        return "highest_transformation_potential"
+    if rating == 4:
+        return "great_ngos"
+    return "needs_more_context"
+
+
+def _ranking_name_key(value: str) -> str:
+    text = str(value or "").lower()
+    text = re.sub(r"\b(public|charitable|educational|education|seva|social|welfare)\b", " ", text)
+    text = re.sub(r"\b(trust|society|foundation|samsthe|sanstha|ngo|organization|organisation)\b", " ", text)
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return " ".join(text.split())
+
+
+def _ranking_ngo_ref(row: dict) -> str:
+    # Keep historical lead IDs unchanged so existing Contact Tracker rows remain
+    # deduplicated. Where there is no lead ID, use a stable normalized name.
+    lead_id = str(row.get("lead_id") or "").strip()
+    if lead_id:
+        return lead_id
+    name = _ranking_name_key(row.get("ngo_name") or row.get("name") or "")
+    if name:
+        return name
+    website = str(row.get("website") or "").strip()
+    if website:
+        try:
+            domain = urlparse(website if website.startswith(("http://", "https://")) else "https://" + website).netloc.lower().replace("www.", "")
+            if domain:
+                return f"domain:{domain}"
+        except Exception:
+            pass
+    return "ngo:" + hashlib.sha1(json.dumps(row, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+
+
+def _final_ranking_state_path(region: str) -> Path:
+    return _workspace_dir(region or "Karnataka") / "final_ranking_state.json"
+
+
+def _read_final_ranking_state(region: str) -> dict:
+    path = _final_ranking_state_path(region)
+    if not path.exists():
+        return {"version": 1, "region": region, "selections": {}, "overrides": {}, "updated_at": ""}
+    with _FINAL_RANKING_LOCK:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("version", 1)
+    data.setdefault("region", region)
+    if not isinstance(data.get("selections"), dict):
+        data["selections"] = {}
+    if not isinstance(data.get("overrides"), dict):
+        data["overrides"] = {}
+    data.setdefault("updated_at", "")
+    return data
+
+
+def _write_final_ranking_state(region: str, data: dict) -> dict:
+    path = _final_ranking_state_path(region)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data["version"] = 1
+    data["region"] = region
+    data["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    with _FINAL_RANKING_LOCK:
+        _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return data
+
+
+def _workstream_review_candidates(data: dict) -> list[dict]:
+    rows: list[dict] = []
     for pm_name, pm in (data.get("pms") or {}).items():
-        pm_counts.setdefault(pm_name, {"5":0,"4":0,"3":0,"2":0,"1":0,"total":0})
         tasks = pm.get("tasks") or []
         responses = pm.get("responses") or {}
         for idx, task in enumerate(tasks):
-            resp = responses.get(str(idx)) or {}
-            base_row = {
-                "ngo_name": task.get("ngo_name") or task.get("name") or "",
+            response = responses.get(str(idx)) or {}
+            submitted = isinstance(response, dict) and bool(response.get("submitted"))
+            try:
+                rating = int(float(str(response.get("rank") or response.get("decision") or "0"))) if submitted else 0
+            except Exception:
+                rating = 0
+            row = {
+                "pm": pm_name,
                 "reviewer": pm_name,
-                "website": task.get("website") or "",
-                "one_line_understanding": task.get("one_line_understanding") or _first_sentence(task.get("background") or ""),
-                "background": task.get("background") or "",
-                "source": task.get("source_mix") or "",
                 "task_index": idx,
+                "task_type": pm.get("task_type", "shortlisting"),
+                "ngo_name": task.get("ngo_name") or task.get("name") or "",
+                "website": task.get("website") or "",
+                "background": task.get("background") or "",
+                "one_line_understanding": task.get("one_line_understanding") or _first_sentence(task.get("background") or ""),
+                "lead_id": task.get("lead_id") or "",
+                "source_mix": task.get("source_mix") or task.get("source") or "",
+                "contact_number": task.get("contact_number") or response.get("contact_number") or response.get("referral_poc") or "",
+                "referred_by": task.get("referred_by") or response.get("referral_source") or "",
+                "rating": rating,
+                "rank": rating,
+                "comment": (response.get("reason") or response.get("ngo_description") or "") if submitted else "",
+                "reason": (response.get("reason") or response.get("ngo_description") or "") if submitted else "",
+                "submitted": submitted,
+                "submitted_at": response.get("submitted_at") or "" if submitted else "",
             }
-            if isinstance(resp, dict) and resp.get("submitted"):
-                try: rating = int(float(str(resp.get("rank") or resp.get("decision") or "0")))
-                except Exception: rating = 0
-                base_row.update({"rating": rating, "comment": resp.get("reason") or resp.get("ngo_description") or "", "submitted_at": resp.get("submitted_at") or ""})
-                if str(rating) in grouped:
-                    grouped[str(rating)].append(base_row)
-                    pm_counts[pm_name][str(rating)] += 1
-                    pm_counts[pm_name]["total"] += 1
-            else:
-                grouped["pending"].append(base_row)
-    return _json(True, grouped_by_rating=grouped, pm_counts=pm_counts, pending_count=len(grouped["pending"]), total_rated=sum(v["total"] for v in pm_counts.values()), total_assigned=sum(len((pm.get("tasks") or [])) for pm in (data.get("pms") or {}).values()))
+            row["ngo_ref"] = _ranking_ngo_ref(row)
+            rows.append(row)
+    return rows
+
+
+def _build_final_board_rows(region: str = "Karnataka") -> list[dict]:
+    data = _read_workstream_payload()
+    review_rows = [row for row in _workstream_review_candidates(data) if row.get("submitted") and int(row.get("rating") or 0) > 0]
+    state = _read_final_ranking_state(region)
+    selections = state.get("selections") or {}
+    overrides = state.get("overrides") or {}
+
+    lead_rows = _read_lead_pool(region)
+    by_lead_id = {str(r.get("lead_id") or ""): r for r in lead_rows if r.get("lead_id")}
+    by_name = {_ranking_name_key(r.get("ngo_name") or ""): r for r in lead_rows if _ranking_name_key(r.get("ngo_name") or "")}
+
+    grouped: dict[str, list[dict]] = {}
+    for row in review_rows:
+        grouped.setdefault(str(row.get("ngo_ref") or _ranking_ngo_ref(row)), []).append(row)
+
+    # A stored selection snapshot keeps an explicitly promoted NGO visible even
+    # if the underlying workstream task is later moved or cleaned up.
+    for ref, selection in selections.items():
+        if ref in grouped:
+            continue
+        snapshot = dict((selection or {}).get("snapshot") or {})
+        if snapshot:
+            snapshot["ngo_ref"] = ref
+            snapshot["submitted"] = True
+            snapshot["rating"] = int(snapshot.get("rating") or snapshot.get("pm_rating") or 0)
+            grouped[ref] = [snapshot]
+
+    out: list[dict] = []
+    for ref, rows in grouped.items():
+        rows = sorted(rows, key=lambda r: (int(r.get("rating") or 0), len(str(r.get("comment") or "")), str(r.get("submitted_at") or "")), reverse=True)
+        best = rows[0]
+        lead = by_lead_id.get(str(best.get("lead_id") or "")) or by_name.get(_ranking_name_key(best.get("ngo_name") or "")) or {}
+        ratings = [int(r.get("rating") or 0) for r in rows if int(r.get("rating") or 0) > 0]
+        comments: list[str] = []
+        reviewers: list[str] = []
+        for row in rows:
+            comment = str(row.get("comment") or row.get("reason") or "").strip()
+            if comment and comment not in comments:
+                comments.append(comment)
+            reviewer = str(row.get("reviewer") or row.get("pm") or "").strip()
+            if reviewer and reviewer not in reviewers:
+                reviewers.append(reviewer)
+        max_rating = max(ratings) if ratings else int(best.get("rating") or 0)
+        avg_rating = round(sum(ratings) / len(ratings), 2) if ratings else 0
+        longest_comment = max(comments, key=len) if comments else ""
+        selection = selections.get(ref) or {}
+        override = overrides.get(ref) or {}
+        default_bucket = _final_bucket_from_rating(max_rating)
+        effective_bucket = _final_bucket_key(override.get("final_bucket") or selection.get("final_bucket") or default_bucket)
+        original_name = best.get("ngo_name") or lead.get("ngo_name") or ""
+        original_profile = best.get("one_line_understanding") or lead.get("one_line_understanding") or best.get("background") or lead.get("background_summary") or ""
+        original_comment = longest_comment
+        out.append({
+            "ngo_ref": ref,
+            "lead_id": best.get("lead_id") or lead.get("lead_id") or "",
+            "ngo_name": str(override.get("display_name") if "display_name" in override else original_name),
+            "original_ngo_name": original_name,
+            "website": best.get("website") or lead.get("website") or "",
+            "district": lead.get("district") or "",
+            "source_mix": best.get("source_mix") or lead.get("source_mix") or lead.get("source_type") or "",
+            "background": str(override.get("profile_text") if "profile_text" in override else (best.get("background") or lead.get("background_summary") or original_profile)),
+            "one_line_understanding": str(override.get("profile_text") if "profile_text" in override else original_profile),
+            "original_profile_text": original_profile,
+            "pm_reviewer": " | ".join(reviewers),
+            "pm_reviewers": reviewers,
+            "reviewers": len(reviewers),
+            "pm_rating": max_rating,
+            "avg_rating": avg_rating,
+            "pm_comment": original_comment,
+            "all_pm_comments": comments,
+            "final_comment": str(override.get("final_comment") if "final_comment" in override else original_comment),
+            "original_final_comment": original_comment,
+            "effective_bucket": effective_bucket,
+            "final_bucket": effective_bucket,
+            "selected_for_final": bool(selection),
+            "selected_at": selection.get("selected_at") or "",
+            "selection_source": selection.get("source") or "",
+            "is_override": bool(override),
+            "override_updated_at": override.get("updated_at") or "",
+            "contact_number": best.get("contact_number") or lead.get("contact_number") or lead.get("phone") or "",
+            "referred_by": best.get("referred_by") or lead.get("referred_by") or "",
+        })
+
+    bucket_order = {"highest_transformation_potential": 0, "great_ngos": 1, "needs_more_context": 2}
+    out.sort(key=lambda r: (
+        bucket_order.get(str(r.get("effective_bucket") or ""), 9),
+        0 if r.get("selected_for_final") else 1,
+        -int(r.get("pm_rating") or 0),
+        str(r.get("ngo_name") or "").lower(),
+    ))
+    rank_by_bucket: dict[str, int] = {}
+    for row in out:
+        bucket = str(row.get("effective_bucket") or "needs_more_context")
+        rank_by_bucket[bucket] = rank_by_bucket.get(bucket, 0) + 1
+        row["final_rank"] = str(rank_by_bucket[bucket])
+    return out
+
+
+@app.get("/ranking/compiled-review")
+def ranking_compiled_review(region: str = "Karnataka"):
+    data = _read_workstream_payload()
+    final_state = _read_final_ranking_state(region)
+    selections = final_state.get("selections") or {}
+    grouped = {str(i): [] for i in [5,4,3,2,1]}
+    grouped["pending"] = []
+    pm_counts: dict[str, dict] = {}
+    for row in _workstream_review_candidates(data):
+        pm_name = str(row.get("reviewer") or row.get("pm") or "")
+        pm_counts.setdefault(pm_name, {"5":0,"4":0,"3":0,"2":0,"1":0,"total":0})
+        base_row = {
+            "ngo_ref": row.get("ngo_ref"),
+            "lead_id": row.get("lead_id") or "",
+            "ngo_name": row.get("ngo_name") or "",
+            "reviewer": pm_name,
+            "website": row.get("website") or "",
+            "one_line_understanding": row.get("one_line_understanding") or "",
+            "background": row.get("background") or "",
+            "source": row.get("source_mix") or "",
+            "task_index": row.get("task_index"),
+            "selected_for_final": bool(selections.get(str(row.get("ngo_ref") or ""))),
+            "final_bucket": (selections.get(str(row.get("ngo_ref") or "")) or {}).get("final_bucket") or "",
+        }
+        if row.get("submitted"):
+            rating = int(row.get("rating") or 0)
+            base_row.update({"rating": rating, "comment": row.get("comment") or "", "submitted_at": row.get("submitted_at") or ""})
+            if str(rating) in grouped:
+                grouped[str(rating)].append(base_row)
+                pm_counts[pm_name][str(rating)] += 1
+                pm_counts[pm_name]["total"] += 1
+        else:
+            grouped["pending"].append(base_row)
+    return _json(
+        True,
+        region=region,
+        grouped_by_rating=grouped,
+        pm_counts=pm_counts,
+        pending_count=len(grouped["pending"]),
+        total_rated=sum(v["total"] for v in pm_counts.values()),
+        total_assigned=sum(len((pm.get("tasks") or [])) for pm in (data.get("pms") or {}).values()),
+        final_selection_count=len(selections),
+    )
+
+
+@app.post("/ranking/final-selection")
+def ranking_final_selection(payload: dict | None = None):
+    payload = payload or {}
+    region = str(payload.get("region") or "Karnataka")
+    requested = [str(x).strip() for x in (payload.get("ngo_refs") or []) if str(x).strip()]
+    if not requested:
+        one = str(payload.get("ngo_ref") or "").strip()
+        if one:
+            requested = [one]
+    if not requested:
+        return _json(False, status_code=400, error="ngo_ref or ngo_refs is required")
+    bucket = _final_bucket_key(payload.get("final_bucket") or payload.get("bucket") or "highest_transformation_potential")
+    if bucket not in _FINAL_BUCKETS:
+        return _json(False, status_code=400, error="Invalid final_bucket")
+
+    candidates: dict[str, list[dict]] = {}
+    for row in _workstream_review_candidates(_read_workstream_payload()):
+        if not row.get("submitted") or int(row.get("rating") or 0) <= 0:
+            continue
+        candidates.setdefault(str(row.get("ngo_ref") or ""), []).append(row)
+
+    path = _final_ranking_state_path(region)
+    undo_before = _undo_snapshot_before([path])
+    state = _read_final_ranking_state(region)
+    selections = state.setdefault("selections", {})
+    now_s = time.strftime("%Y-%m-%d %H:%M:%S")
+    sent = 0
+    updated = 0
+    skipped: list[dict] = []
+    for ref in dict.fromkeys(requested):
+        rows = candidates.get(ref) or []
+        if not rows:
+            skipped.append({"ngo_ref": ref, "reason": "not_found_in_submitted_combined_review"})
+            continue
+        rows = sorted(rows, key=lambda r: (int(r.get("rating") or 0), len(str(r.get("comment") or ""))), reverse=True)
+        best = rows[0]
+        existing = selections.get(ref)
+        snapshot = {
+            "ngo_ref": ref,
+            "lead_id": best.get("lead_id") or "",
+            "ngo_name": best.get("ngo_name") or "",
+            "website": best.get("website") or "",
+            "background": best.get("background") or "",
+            "one_line_understanding": best.get("one_line_understanding") or "",
+            "rating": int(best.get("rating") or 0),
+            "comment": best.get("comment") or "",
+            "source_mix": best.get("source_mix") or "",
+        }
+        selections[ref] = {
+            "ngo_ref": ref,
+            "final_bucket": bucket,
+            "selected_at": existing.get("selected_at") if isinstance(existing, dict) and existing.get("selected_at") else now_s,
+            "updated_at": now_s,
+            "source": "combined_review",
+            "snapshot": snapshot,
+        }
+        if existing:
+            updated += 1
+        else:
+            sent += 1
+    _write_final_ranking_state(region, state)
+    _workspace_log(region, "ranking_final_selection", {"sent_count": sent, "updated_count": updated, "bucket": bucket, "ngo_refs": requested[:100], "skipped": skipped[:100]})
+    _undo_snapshot_after("ranking_final_selection", f"Combined Review → Final Ranking: {sent} new, {updated} updated", region, [path], undo_before)
+    return _json(True, region=region, final_bucket=bucket, sent_count=sent, updated_count=updated, selected_count=sent + updated, skipped_count=len(skipped), skipped=skipped[:100])
+
+
+@app.post("/ranking/final-overrides/update")
+def ranking_final_override_update(payload: dict | None = None):
+    payload = payload or {}
+    region = str(payload.get("region") or "Karnataka")
+    ref = str(payload.get("ngo_ref") or "").strip()
+    if not ref:
+        return _json(False, status_code=400, error="ngo_ref is required")
+    path = _final_ranking_state_path(region)
+    undo_before = _undo_snapshot_before([path])
+    state = _read_final_ranking_state(region)
+    overrides = state.setdefault("overrides", {})
+    if payload.get("reset") is True:
+        existed = ref in overrides
+        overrides.pop(ref, None)
+        _write_final_ranking_state(region, state)
+        _workspace_log(region, "ranking_final_override_reset", {"ngo_ref": ref, "existed": existed})
+        _undo_snapshot_after("ranking_final_override_reset", "Final Ranking NGO text restored", region, [path], undo_before)
+        return _json(True, region=region, ngo_ref=ref, reset=True, existed=existed)
+
+    valid_refs = {str(row.get("ngo_ref") or "") for row in _build_final_board_rows(region)}
+    if ref not in valid_refs:
+        return _json(False, status_code=404, error="NGO was not found in Final Ranking")
+    current = dict(overrides.get(ref) or {})
+    for field in ("display_name", "profile_text", "final_comment"):
+        if field in payload:
+            current[field] = str(payload.get(field) or "")
+    if "final_bucket" in payload:
+        current["final_bucket"] = _final_bucket_key(payload.get("final_bucket") or "")
+    current["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    overrides[ref] = current
+    _write_final_ranking_state(region, state)
+    _workspace_log(region, "ranking_final_override_update", {"ngo_ref": ref, "fields": sorted(k for k in payload if k in {"display_name", "profile_text", "final_comment", "final_bucket"})})
+    _undo_snapshot_after("ranking_final_override_update", "Final Ranking NGO text updated", region, [path], undo_before)
+    return _json(True, region=region, ngo_ref=ref, override=current)
 
 
 @app.get("/ranking/final-board")
-def ranking_final_board():
-    data = _read_workstream_payload()
-    rows = _workstream_rows(data, only_global=False)
-    out = []
+def ranking_final_board(region: str = "Karnataka"):
+    rows = _build_final_board_rows(region)
+    grouped = {key: [] for key in ["highest_transformation_potential", "great_ngos", "needs_more_context"]}
     for row in rows:
-        try: rating = int(float(str(row.get("rank") or row.get("decision") or "0")))
-        except Exception: rating = 0
-        out.append({
-            "ngo_name": row.get("ngo_name"), "website": row.get("website"), "background": row.get("background"),
-            "pm_reviewer": row.get("pm"), "pm_rating": rating, "pm_comment": row.get("reason"),
-            "effective_bucket": _rating_to_bucket(rating), "is_override": False, "final_rank": "", "final_comment": "",
-        })
-    out.sort(key=lambda r: (r.get("pm_rating") or 0, r.get("ngo_name") or ""), reverse=True)
-    return _json(True, count=len(out), rows=out)
+        grouped.setdefault(_final_bucket_key(row.get("effective_bucket") or ""), []).append(row)
+    return _json(
+        True,
+        region=region,
+        count=len(rows),
+        rows=rows,
+        grouped_by_bucket=grouped,
+        explicitly_selected_count=sum(1 for row in rows if row.get("selected_for_final")),
+        override_count=sum(1 for row in rows if row.get("is_override")),
+    )
 
 
 @app.get("/ranking/final-summary")
-def ranking_final_summary():
-    data = _read_workstream_payload()
-    rows = _workstream_rows(data, only_global=False)
+def ranking_final_summary(region: str = "Karnataka"):
+    rows = _build_final_board_rows(region)
     rating_counts = {str(i): 0 for i in [5,4,3,2,1]}
-    bucket_counts: dict[str, int] = {}
+    bucket_counts = {key: 0 for key in ["highest_transformation_potential", "great_ngos", "needs_more_context"]}
     for row in rows:
-        try: rating = int(float(str(row.get("rank") or row.get("decision") or "0")))
-        except Exception: rating = 0
+        rating = int(row.get("pm_rating") or 0)
         if str(rating) in rating_counts:
             rating_counts[str(rating)] += 1
-        bucket = _rating_to_bucket(rating)
+        bucket = _final_bucket_key(row.get("effective_bucket") or "")
         bucket_counts[bucket] = bucket_counts.get(bucket, 0) + 1
-    return _json(True, total_reviewed=len(rows), rating_distribution=rating_counts, final_buckets=bucket_counts, total_assigned=sum(len((pm.get("tasks") or [])) for pm in (data.get("pms") or {}).values()))
+    return _json(
+        True,
+        region=region,
+        total_reviewed=len(rows),
+        rating_distribution=rating_counts,
+        final_buckets=bucket_counts,
+        explicitly_selected_count=sum(1 for row in rows if row.get("selected_for_final")),
+        total_assigned=sum(len((pm.get("tasks") or [])) for pm in (_read_workstream_payload().get("pms") or {}).values()),
+    )
 
 
 
@@ -7281,7 +7778,15 @@ CONTACT_TRACKER_HEADERS = [
     "final_bucket", "website", "source_mix", "poc_name", "contact_number", "referred_by",
     "contact_status", "outreach_owner", "meeting_date", "meeting_time", "meeting_notes",
     "next_follow_up_date", "tracker_comment", "pm_reviewer", "pm_rating", "pm_comment",
-    "background", "one_line_understanding", "sent_from_final_at", "created_at", "updated_at",
+    "background", "one_line_understanding",
+    # Contact Supporter fields. Stored as pipe-separated values where there can be many.
+    "all_emails", "selected_to_emails", "selected_cc_emails", "all_phones", "selected_phone",
+    "linkedin_org_urls", "linkedin_people_urls", "contact_form_urls", "contact_source_urls",
+    "best_contact_route", "contact_confidence", "contact_confidence_reason",
+    "email_subject", "email_body", "linkedin_message", "website_detail", "reviewer_line",
+    "outreach_locked", "manual_review_needed", "query_mode", "queries_used", "contact_generated_at",
+    "outreach_template_name",
+    "sent_from_final_at", "created_at", "updated_at",
 ]
 
 CONTACT_STATUSES = {
@@ -7333,8 +7838,9 @@ def _bucket_key(value: str) -> str:
     text = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
     aliases = {
         "final_shortlist": "final_shortlist", "shortlist": "final_shortlist",
-        "strong_maybe": "strong_maybe", "maybe": "strong_maybe",
-        "needs_follow_up": "needs_follow_up", "follow_up": "needs_follow_up",
+        "highest_transformation_potential": "final_shortlist", "transformation_potential": "final_shortlist",
+        "strong_maybe": "strong_maybe", "maybe": "strong_maybe", "great_ngos": "strong_maybe",
+        "needs_follow_up": "needs_follow_up", "follow_up": "needs_follow_up", "needs_more_context": "needs_follow_up",
         "hold": "hold", "reject": "reject", "rejected": "reject",
     }
     return aliases.get(text, text)
@@ -7352,7 +7858,7 @@ def _bucket_label(value: str) -> str:
 
 
 def _row_ngo_ref(row: dict) -> str:
-    return str(row.get("ngo_ref") or row.get("lead_id") or _normalise_lead_name(row.get("ngo_name") or "") or row.get("ngo_name") or "").strip()
+    return str(row.get("ngo_ref") or _ranking_ngo_ref(row)).strip()
 
 
 def _domain_from_url(value: str) -> str:
@@ -7367,42 +7873,27 @@ def _domain_from_url(value: str) -> str:
 
 
 def _final_rows_for_tracker(region: str = "Karnataka") -> list[dict]:
-    data = _read_workstream_payload()
-    rows = _workstream_rows(data, only_global=False)
-    lead_rows = _read_lead_pool(region)
-    by_lead_id = {str(r.get("lead_id") or ""): r for r in lead_rows if r.get("lead_id")}
-    by_name = {_normalise_lead_name(r.get("ngo_name") or ""): r for r in lead_rows if _normalise_lead_name(r.get("ngo_name") or "")}
-    out = []
-    rank_by_bucket: dict[str, int] = {}
-    for row in rows:
-        try:
-            rating = int(float(str(row.get("rank") or row.get("decision") or "0")))
-        except Exception:
-            rating = 0
-        if not rating:
-            continue
-        lead = by_lead_id.get(str(row.get("lead_id") or "")) or by_name.get(_normalise_lead_name(row.get("ngo_name") or "")) or {}
-        bucket = _rating_to_bucket(rating)
-        bkey = _bucket_key(bucket)
-        rank_by_bucket[bkey] = rank_by_bucket.get(bkey, 0) + 1
+    board_rows = _build_final_board_rows(region)
+    out: list[dict] = []
+    for row in board_rows:
+        bucket_key = _bucket_key(row.get("effective_bucket") or row.get("final_bucket") or "")
         out.append({
             "ngo_ref": _row_ngo_ref(row),
-            "lead_id": row.get("lead_id") or lead.get("lead_id") or "",
-            "ngo_name": row.get("ngo_name") or lead.get("ngo_name") or "",
-            "district": lead.get("district") or "",
-            "final_rank": str(rank_by_bucket[bkey]),
-            "final_bucket": bucket,
-            "website": row.get("website") or lead.get("website") or "",
-            "source_mix": row.get("source_mix") or lead.get("source_mix") or lead.get("source_type") or row.get("referral_source") or "",
-            "contact_number": row.get("contact_number") or lead.get("contact_number") or lead.get("phone") or "",
-            "referred_by": row.get("referral_poc") or lead.get("referred_by") or "",
-            "pm_reviewer": row.get("pm") or "",
-            "pm_rating": str(rating),
-            "pm_comment": row.get("reason") or row.get("ngo_description") or "",
-            "background": row.get("background") or lead.get("background_summary") or "",
-            "one_line_understanding": row.get("one_line_understanding") or lead.get("one_line_understanding") or _first_sentence(row.get("background") or lead.get("background_summary") or ""),
+            "lead_id": row.get("lead_id") or "",
+            "ngo_name": row.get("ngo_name") or "",
+            "district": row.get("district") or "",
+            "final_rank": row.get("final_rank") or "",
+            "final_bucket": _bucket_label(bucket_key),
+            "website": row.get("website") or "",
+            "source_mix": row.get("source_mix") or "",
+            "contact_number": row.get("contact_number") or "",
+            "referred_by": row.get("referred_by") or "",
+            "pm_reviewer": row.get("pm_reviewer") or "",
+            "pm_rating": str(row.get("pm_rating") or ""),
+            "pm_comment": row.get("final_comment") or row.get("pm_comment") or "",
+            "background": row.get("background") or "",
+            "one_line_understanding": row.get("one_line_understanding") or _first_sentence(row.get("background") or ""),
         })
-    out.sort(key=lambda r: (_bucket_key(r.get("final_bucket")) != "final_shortlist", -(int(r.get("pm_rating") or 0)), int(r.get("final_rank") or 999999)))
     return out
 
 
@@ -7414,6 +7905,435 @@ def _contact_tracker_key(row: dict) -> str:
     if domain:
         return f"domain:{domain}"
     return f"name:{_normalise_lead_name(row.get('ngo_name') or '')}|district:{str(row.get('district') or '').strip().lower()}"
+
+
+
+
+def _split_multi_value(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        raw_parts = [str(x or "") for x in value]
+    else:
+        text = str(value or "").strip()
+        if not text:
+            return []
+        raw_parts = []
+        if text[:1] in "[{":
+            try:
+                data = json.loads(text)
+                if isinstance(data, list):
+                    raw_parts = [str(x or "") for x in data]
+                elif isinstance(data, dict):
+                    raw_parts = [str(x or "") for x in data.values()]
+            except Exception:
+                raw_parts = []
+        if not raw_parts:
+            raw_parts = re.split(r"[|;\n]+", text)
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in raw_parts:
+        item = re.sub(r"\s+", " ", str(part or "").strip().strip(","))
+        if not item:
+            continue
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def _join_multi_value(values) -> str:
+    return " | ".join(_split_multi_value(values))
+
+
+_EMAIL_RE = re.compile(r"(?<![\w.+-])([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})(?![\w.-])", re.I)
+_PHONE_RE = re.compile(r"(?:(?:\+91|0)?[\s\-.]?[6-9]\d{2}[\s\-.]?\d{3}[\s\-.]?\d{4}|0\d{2,4}[\s\-.]?\d{6,8})")
+
+
+def _extract_emails(text: str) -> list[str]:
+    bad_ext = {"png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "css", "js"}
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _EMAIL_RE.findall(str(text or "")):
+        email = m.strip().strip(".,;:()[]{}<>\"'").lower()
+        if not email or "example." in email or email.endswith("@domain.com"):
+            continue
+        tld = email.rsplit(".", 1)[-1].lower()
+        if tld in bad_ext:
+            continue
+        if any(x in email for x in ["sentry.", "wixpress", "wordpress", "schema.org"]):
+            continue
+        if email not in seen:
+            seen.add(email)
+            out.append(email)
+    return out
+
+
+def _clean_phone(value: str) -> str:
+    raw = str(value or "")
+    digits = re.sub(r"\D+", "", raw)
+    if digits.startswith("91") and len(digits) == 12:
+        return "+91 " + digits[2:7] + " " + digits[7:]
+    if len(digits) == 10 and digits[0] in "6789":
+        return "+91 " + digits[:5] + " " + digits[5:]
+    if len(digits) >= 8:
+        return raw.strip().strip(".,;:()[]{}")
+    return ""
+
+
+def _extract_phones(text: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _PHONE_RE.findall(str(text or "")):
+        phone = _clean_phone(m)
+        if not phone:
+            continue
+        key = re.sub(r"\D+", "", phone)
+        if len(key) < 8 or key in seen:
+            continue
+        seen.add(key)
+        out.append(phone)
+    return out
+
+
+def _contact_queries(ngo_name: str, region: str, mode: str) -> list[str]:
+    name = str(ngo_name or "").strip()
+    reg = str(region or "Karnataka").strip() or "Karnataka"
+    mode = str(mode or "balanced").lower()
+    cheap = [
+        f'"{name}" {reg} NGO official website contact email phone',
+        f'"{name}" founder director trustee LinkedIn {reg}',
+    ]
+    balanced = [
+        f'"{name}" {reg} NGO official website',
+        f'"{name}" contact email phone',
+        f'"{name}" founder director trustee secretary',
+        f'site:linkedin.com "{name}" {reg}',
+    ]
+    deep = [
+        f'"{name}" {reg} NGO official website',
+        f'"{name}" contact email phone',
+        f'"{name}" annual report email phone',
+        f'"{name}" founder director trustee secretary',
+        f'site:linkedin.com/company "{name}"',
+        f'site:linkedin.com/in "{name}" founder director trustee',
+    ]
+    if mode == "cheap":
+        return cheap
+    if mode == "deep":
+        return deep
+    return balanced
+
+
+def _is_low_value_contact_url(url: str) -> bool:
+    u = str(url or "").lower()
+    bad = [
+        "ngodarpan", "darpan", "csrbox", "justdial", "sulekha", "zaubacorp", "tofler",
+        "facebook.com", "instagram.com", "twitter.com", "x.com/", "youtube.com", "youtu.be",
+        "guidestar", "give.do", "giveindia", "impactguru", "wikipedia.org", "wikimedia.org",
+    ]
+    return any(x in u for x in bad)
+
+
+def _is_linkedin_org(url: str) -> bool:
+    u = str(url or "").lower()
+    return "linkedin.com/company" in u or "linkedin.com/school" in u
+
+
+def _is_linkedin_person(url: str) -> bool:
+    return "linkedin.com/in/" in str(url or "").lower()
+
+
+def _rank_emails(emails: list[str]) -> list[str]:
+    def score(email: str) -> tuple[int, str]:
+        e = email.lower()
+        local = e.split("@", 1)[0]
+        s = 50
+        if any(x in local for x in ["director", "founder", "trustee", "secretary", "ceo", "head", "program", "programme"]):
+            s -= 30
+        if any(x in local for x in ["info", "contact", "admin", "office", "hello"]):
+            s -= 18
+        if any(x in local for x in ["noreply", "no-reply", "support", "careers", "hr"]):
+            s += 50
+        if any(e.endswith("@" + d) for d in ["gmail.com", "yahoo.com", "rediffmail.com", "hotmail.com", "outlook.com"]):
+            s += 6
+        return (s, e)
+    return sorted(_split_multi_value(emails), key=score)
+
+
+def _fill_contact_template(template: str, variables: dict) -> str:
+    text = str(template or "")
+    for key, value in variables.items():
+        text = text.replace("[" + key + "]", str(value or ""))
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _default_contact_templates(settings: dict | None = None) -> dict:
+    settings = settings or {}
+    return {
+        "sender_name": settings.get("sender_name") or "Milan",
+        "email_subject_template": settings.get("email_subject_template") or "Quick Feeding India conversation",
+        "email_body_template": settings.get("email_body_template") or (
+            "Hi [contact_name_or_team],\n\n"
+            "I’m [sender_name] from Feeding India, by Eternal Foundation.\n\n"
+            "Your organization stood out in our Karnataka review. We went through your public work, especially [website_detail]. [reviewer_line]\n\n"
+            "Feeding India’s Daily Feeding Program supports child-focused institutions through daily nutritious meals or ration support.\n\n"
+            "Could we speak for 5 minutes to understand your work and see if there may be a fit? You can also reply here with your current food/ration support needs.\n\n"
+            "Regards,\n[sender_name]"
+        ),
+        "linkedin_template": settings.get("linkedin_template") or (
+            "Hi [contact_name_or_team], I’m [sender_name] from Feeding India, by Eternal Foundation. "
+            "We came across [ngo_name] during our Karnataka review and wanted to understand your work better. "
+            "Would you be open to a quick 5-minute conversation on possible food/ration support?"
+        ),
+        "feeding_india_website": settings.get("feeding_india_website") or "",
+        "annual_report_link": settings.get("annual_report_link") or "",
+        "social_links": settings.get("social_links") or "",
+        "max_first_wave_emails": int(settings.get("max_first_wave_emails") or 3),
+        "template_name": settings.get("template_name") or "default",
+    }
+
+
+def _fallback_contact_copy(row: dict, evidence: dict, settings: dict | None = None) -> dict:
+    cfg = _default_contact_templates(settings)
+    reviewer_raw = str(row.get("pm_comment") or row.get("tracker_comment") or row.get("one_line_understanding") or "").strip()
+    reviewer_line = ""
+    if reviewer_raw:
+        reviewer_line = _first_sentence(reviewer_raw, 140)
+        if reviewer_line and not reviewer_line.lower().startswith("our"):
+            reviewer_line = "Our reviewer noted: " + reviewer_line
+    detail = evidence.get("website_detail") or _first_sentence(row.get("one_line_understanding") or row.get("background") or "", 130) or "your work with children"
+    variables = {
+        "ngo_name": row.get("ngo_name") or "your organization",
+        "contact_name_or_team": row.get("poc_name") or "Team",
+        "sender_name": cfg["sender_name"],
+        "website_detail": detail,
+        "reviewer_line": reviewer_line,
+        "category": row.get("final_bucket") or "",
+        "rating": row.get("pm_rating") or "",
+        "program_name": "Daily Feeding Program",
+        "feeding_india_website": cfg["feeding_india_website"],
+        "annual_report_link": cfg["annual_report_link"],
+        "social_links": cfg["social_links"],
+    }
+    return {
+        "website_detail": detail,
+        "reviewer_line": reviewer_line,
+        "email_subject": _fill_contact_template(cfg["email_subject_template"], variables),
+        "email_body": _fill_contact_template(cfg["email_body_template"], variables),
+        "linkedin_message": _fill_contact_template(cfg["linkedin_template"], variables),
+        "outreach_template_name": cfg["template_name"],
+        "source": "fallback",
+    }
+
+
+def _call_contact_haiku(row: dict, evidence: dict, settings: dict | None = None) -> dict:
+    cfg = _default_contact_templates(settings)
+    fallback = _fallback_contact_copy(row, evidence, settings)
+    if _get_anthropic() is None or not os.environ.get("ANTHROPIC_API_KEY"):
+        return fallback
+    model = os.environ.get("CONTACT_AI_MODEL") or os.environ.get("HAIKU_MODEL") or os.environ.get("STORY_MODEL") or "claude-haiku-4-5-20251001"
+    prompt = f"""
+You generate extremely brief outreach copy for Feeding India's Daily Feeding Program.
+Use ONLY the provided reviewer note, website/search snippets, and template variables. Do not invent facts. No fluff. Avoid: amazing, incredible, synergy, best.
+Return ONLY JSON with: website_detail, reviewer_line, email_subject, email_body, linkedin_message.
+
+Rules:
+- website_detail: max 16 words, factual, lower-case phrase is okay.
+- reviewer_line: max 16 words. Use only if positive and useful; else empty.
+- email_body: fill the user's template exactly in structure. Keep it short.
+- linkedin_message: max 55 words.
+
+Template variables:
+{json.dumps({
+    "sender_name": cfg["sender_name"],
+    "ngo_name": row.get("ngo_name") or "",
+    "contact_name_or_team": row.get("poc_name") or "Team",
+    "email_subject_template": cfg["email_subject_template"],
+    "email_body_template": cfg["email_body_template"],
+    "linkedin_template": cfg["linkedin_template"],
+    "feeding_india_website": cfg["feeding_india_website"],
+    "annual_report_link": cfg["annual_report_link"],
+    "social_links": cfg["social_links"],
+}, ensure_ascii=False)}
+
+Reviewer/context:
+{json.dumps({
+    "pm_rating": row.get("pm_rating"),
+    "pm_comment": row.get("pm_comment"),
+    "background": row.get("background"),
+    "one_line_understanding": row.get("one_line_understanding"),
+    "tracker_comment": row.get("tracker_comment"),
+}, ensure_ascii=False)}
+
+Search evidence:
+{json.dumps(evidence, ensure_ascii=False)[:5000]}
+""".strip()
+    try:
+        client = _get_anthropic().Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+        msg = client.messages.create(
+            model=model,
+            max_tokens=int(os.environ.get("CONTACT_AI_MAX_TOKENS", "700")),
+            temperature=0.05,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        content = _json_text_from_msg(msg)
+        try:
+            data = _clean_json_from_text(content)
+        except Exception:
+            data = json.loads(content)
+        if isinstance(data, dict):
+            out = dict(fallback)
+            for k in ["website_detail", "reviewer_line", "email_subject", "email_body", "linkedin_message"]:
+                if str(data.get(k) or "").strip():
+                    out[k] = str(data.get(k) or "").strip()
+            out["outreach_template_name"] = cfg["template_name"]
+            out["source"] = "haiku"
+            return out
+    except Exception as e:
+        fallback["ai_error"] = str(e)[:240]
+    return fallback
+
+
+def _discover_public_contacts(row: dict, region: str, query_mode: str) -> dict:
+    if not _has_serper_keys():
+        raise RuntimeError("SERPER_API_KEY or SERPER_API_KEYS must be set")
+    ngo_name = str(row.get("ngo_name") or "").strip()
+    if not ngo_name:
+        raise ValueError("NGO name is missing")
+    queries = _contact_queries(ngo_name, region, query_mode)
+    emails: list[str] = []
+    phones: list[str] = []
+    linkedin_org: list[str] = []
+    linkedin_people: list[str] = []
+    contact_forms: list[str] = []
+    source_urls: list[str] = []
+    snippets: list[dict] = []
+    fetch_candidates: list[str] = []
+    for q in queries:
+        data = _serper_post({"q": q, "num": 10, "gl": "in"}, timeout=25)
+        for item in (data.get("organic") or [])[:10]:
+            link = str(item.get("link") or "").strip()
+            title = str(item.get("title") or "")
+            snippet = str(item.get("snippet") or "")
+            hay = "\n".join([title, snippet, link])
+            emails.extend(_extract_emails(hay))
+            phones.extend(_extract_phones(hay))
+            if link:
+                if _is_linkedin_org(link):
+                    linkedin_org.append(link); source_urls.append(link)
+                elif _is_linkedin_person(link):
+                    linkedin_people.append(link); source_urls.append(link)
+                elif "contact" in link.lower() and not _is_low_value_contact_url(link):
+                    contact_forms.append(link); source_urls.append(link)
+                if not _is_low_value_contact_url(link) and link.startswith(("http://", "https://")):
+                    fetch_candidates.append(link)
+            if title or snippet:
+                snippets.append({"title": title[:180], "snippet": snippet[:320], "url": link[:240]})
+    # Fetch only a few likely official/contact pages; Serper is for discovery, fetch is for extracting public contacts.
+    fetched = 0
+    for url in _split_multi_value(fetch_candidates)[:6]:
+        if fetched >= 4:
+            break
+        try:
+            final_url, html = _safe_fetch_text(url, timeout=8, max_bytes=800_000)
+            fetched += 1
+            soup = _make_soup(html)
+            text = soup.get_text(" ", strip=True)
+            merged = "\n".join([final_url, text[:120000], " ".join(a.get("href") or "" for a in soup.find_all("a", href=True)[:300])])
+            found_e = _extract_emails(merged)
+            found_p = _extract_phones(merged)
+            if found_e or found_p or "contact" in final_url.lower():
+                source_urls.append(final_url)
+            emails.extend(found_e)
+            phones.extend(found_p)
+            for a in soup.find_all("a", href=True)[:300]:
+                href = urljoin(final_url, a.get("href") or "")
+                if _is_linkedin_org(href):
+                    linkedin_org.append(href); source_urls.append(href)
+                elif _is_linkedin_person(href):
+                    linkedin_people.append(href); source_urls.append(href)
+                elif "contact" in href.lower() and href.startswith(("http://", "https://")) and not _is_low_value_contact_url(href):
+                    contact_forms.append(href)
+            if not row.get("website") and final_url and not _is_low_value_contact_url(final_url):
+                row["website"] = final_url
+        except Exception:
+            continue
+    ranked_emails = _rank_emails(emails)
+    all_emails = _split_multi_value(ranked_emails)
+    all_phones = _split_multi_value(phones)
+    org_urls = _split_multi_value(linkedin_org)
+    people_urls = _split_multi_value(linkedin_people)
+    form_urls = _split_multi_value(contact_forms)
+    source_urls = _split_multi_value(source_urls)
+    if all_emails and (all_phones or org_urls or people_urls):
+        conf, reason = "High", "Email plus another public contact route found."
+    elif all_emails:
+        conf, reason = "High", "At least one public email found."
+    elif org_urls or people_urls or all_phones or form_urls:
+        conf, reason = "Medium", "No email, but another public contact route found."
+    else:
+        conf, reason = "Low", "No usable public contact route found."
+    route_parts = []
+    if all_emails: route_parts.append("email")
+    if all_phones: route_parts.append("phone")
+    if org_urls or people_urls: route_parts.append("LinkedIn")
+    if form_urls: route_parts.append("contact form")
+    return {
+        "queries": queries,
+        "queries_used": len(queries),
+        "all_emails": all_emails,
+        "all_phones": all_phones,
+        "linkedin_org_urls": org_urls,
+        "linkedin_people_urls": people_urls,
+        "contact_form_urls": form_urls,
+        "contact_source_urls": source_urls,
+        "best_contact_route": " + ".join(route_parts) if route_parts else "manual search needed",
+        "contact_confidence": conf,
+        "contact_confidence_reason": reason,
+        "website_detail": _first_sentence(" ".join([x.get("snippet") or x.get("title") or "" for x in snippets[:4]]), 130),
+        "search_snippets": snippets[:12],
+    }
+
+
+def _generate_contact_supporter_row(row: dict, region: str, query_mode: str, settings: dict | None = None) -> dict:
+    evidence = _discover_public_contacts(row, region, query_mode)
+    cfg = _default_contact_templates(settings)
+    max_first = max(1, min(int(cfg.get("max_first_wave_emails") or 3), 8))
+    all_emails = _split_multi_value(evidence.get("all_emails"))
+    selected_to = all_emails[:1]
+    selected_cc = all_emails[1:max_first]
+    copy = _call_contact_haiku(row, evidence, settings)
+    manual_review_needed = "yes" if evidence.get("contact_confidence") == "Low" else ""
+    if not all_emails and not (evidence.get("linkedin_org_urls") or evidence.get("linkedin_people_urls")):
+        manual_review_needed = "yes"
+    return {
+        "all_emails": _join_multi_value(all_emails),
+        "selected_to_emails": _join_multi_value(selected_to),
+        "selected_cc_emails": _join_multi_value(selected_cc),
+        "all_phones": _join_multi_value(evidence.get("all_phones") or []),
+        "selected_phone": _split_multi_value(evidence.get("all_phones") or [""])[0] if _split_multi_value(evidence.get("all_phones") or []) else "",
+        "linkedin_org_urls": _join_multi_value(evidence.get("linkedin_org_urls") or []),
+        "linkedin_people_urls": _join_multi_value(evidence.get("linkedin_people_urls") or []),
+        "contact_form_urls": _join_multi_value(evidence.get("contact_form_urls") or []),
+        "contact_source_urls": _join_multi_value(evidence.get("contact_source_urls") or []),
+        "best_contact_route": evidence.get("best_contact_route") or "manual search needed",
+        "contact_confidence": evidence.get("contact_confidence") or "Low",
+        "contact_confidence_reason": evidence.get("contact_confidence_reason") or "",
+        "email_subject": copy.get("email_subject") or "Quick Feeding India conversation",
+        "email_body": copy.get("email_body") or "",
+        "linkedin_message": copy.get("linkedin_message") or "",
+        "website_detail": copy.get("website_detail") or evidence.get("website_detail") or "",
+        "reviewer_line": copy.get("reviewer_line") or "",
+        "manual_review_needed": manual_review_needed,
+        "query_mode": query_mode,
+        "queries_used": str(evidence.get("queries_used") or 0),
+        "contact_generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "outreach_template_name": copy.get("outreach_template_name") or cfg.get("template_name") or "default",
+    }
 
 
 def _contact_summary(rows: list[dict]) -> dict:
@@ -7436,8 +8356,18 @@ def _contact_summary(rows: list[dict]) -> dict:
         nf = str(row.get("next_follow_up_date") or "")[:10]
         if nf and nf < today and status not in {"meeting_done", "not_interested", "on_hold"}:
             overdue_followups += 1
+    emails_found = sum(1 for r in rows if _split_multi_value(r.get("all_emails") or r.get("selected_to_emails") or ""))
+    linkedin_found = sum(1 for r in rows if _split_multi_value(r.get("linkedin_org_urls") or "") or _split_multi_value(r.get("linkedin_people_urls") or ""))
+    ready_to_email = sum(1 for r in rows if _split_multi_value(r.get("selected_to_emails") or r.get("all_emails") or "") and str(r.get("manual_review_needed") or "").lower() not in {"1", "true", "yes"})
+    needs_review = sum(1 for r in rows if str(r.get("manual_review_needed") or "").lower() in {"1", "true", "yes"})
+    locked_rows = sum(1 for r in rows if str(r.get("outreach_locked") or "").lower() in {"1", "true", "yes"})
     return {
         "total_in_tracker": len(rows),
+        "emails_found_count": emails_found,
+        "linkedin_found_count": linkedin_found,
+        "ready_to_email_count": ready_to_email,
+        "needs_review_count": needs_review,
+        "locked_rows_count": locked_rows,
         "status_counts": status_counts,
         "not_started_count": status_counts.get("not_started", 0),
         "contacted_count": status_counts.get("contacted", 0),
@@ -7514,6 +8444,66 @@ def contact_tracker(region: str = "Karnataka"):
     return _json(True, region=region, count=len(rows), rows=rows, summary=_contact_summary(rows))
 
 
+
+
+@app.post("/contact-tracker/generate-outreach")
+def contact_tracker_generate_outreach(payload: dict | None = None):
+    payload = payload or {}
+    region = str(payload.get("region") or "Karnataka")
+    query_mode = str(payload.get("query_mode") or "balanced").lower()
+    if query_mode not in {"cheap", "balanced", "deep"}:
+        query_mode = "balanced"
+    settings = payload.get("settings") or {}
+    if not isinstance(settings, dict):
+        settings = {}
+    force = bool(payload.get("force"))
+    all_rows = bool(payload.get("all"))
+    tracker_ids = {str(x).strip() for x in (payload.get("tracker_ids") or []) if str(x).strip()}
+    one_id = str(payload.get("tracker_id") or "").strip()
+    if one_id:
+        tracker_ids.add(one_id)
+    if not all_rows and not tracker_ids:
+        return _json(False, status_code=400, error="tracker_id, tracker_ids, or all=true is required")
+    if not _has_serper_keys():
+        return _json(False, status_code=500, error="SERPER_API_KEY or SERPER_API_KEYS must be set before contact discovery can run")
+
+    max_rows = int(payload.get("limit") or os.environ.get("CONTACT_GENERATE_MAX_ROWS", "25") or 25)
+    max_rows = max(1, min(max_rows, 100))
+    paths = [_contact_tracker_path(region)]
+    undo_before = _undo_snapshot_before(paths)
+    rows = _read_contact_tracker(region)
+    generated = 0
+    skipped: list[dict] = []
+    errors: list[dict] = []
+    now_s = time.strftime("%Y-%m-%d %H:%M:%S")
+    for row in rows:
+        if not all_rows and str(row.get("tracker_id") or "") not in tracker_ids:
+            continue
+        if generated >= max_rows:
+            skipped.append({"ngo_name": row.get("ngo_name"), "reason": "limit_reached"})
+            continue
+        if str(row.get("outreach_locked") or "").lower() in {"1", "true", "yes"} and not force:
+            skipped.append({"ngo_name": row.get("ngo_name"), "reason": "locked"})
+            continue
+        try:
+            patch = _generate_contact_supporter_row(row, region, query_mode, settings)
+            for k, v in patch.items():
+                row[k] = v
+            row["updated_at"] = now_s
+            generated += 1
+        except Exception as e:
+            row["manual_review_needed"] = "yes"
+            row["contact_confidence"] = row.get("contact_confidence") or "Low"
+            row["contact_confidence_reason"] = f"Generation failed: {str(e)[:220]}"
+            row["updated_at"] = now_s
+            errors.append({"ngo_name": row.get("ngo_name"), "error": str(e)[:300]})
+    if generated or errors:
+        _write_contact_tracker(region, rows)
+        _workspace_log(region, "contact_supporter_generated", {"generated_count": generated, "errors": len(errors), "query_mode": query_mode})
+        _undo_snapshot_after("contact_tracker_generate_outreach", f"Contact Supporter generated: {generated} row(s)", region, paths, undo_before)
+    return _json(True, generated_count=generated, skipped=skipped[:100], errors=errors[:100], summary=_contact_summary(rows), rows=rows)
+
+
 @app.post("/contact-tracker/update")
 def contact_tracker_update(payload: dict | None = None):
     payload = payload or {}
@@ -7525,7 +8515,16 @@ def contact_tracker_update(payload: dict | None = None):
     if not tracker_id and not ngo_ref:
         return _json(False, status_code=400, error="tracker_id or ngo_ref is required")
     rows = _read_contact_tracker(region)
-    allowed = {"poc_name", "contact_number", "contact_status", "outreach_owner", "meeting_date", "meeting_time", "meeting_notes", "next_follow_up_date", "tracker_comment"}
+    allowed = {
+        "poc_name", "contact_number", "contact_status", "outreach_owner", "meeting_date",
+        "meeting_time", "meeting_notes", "next_follow_up_date", "tracker_comment",
+        "all_emails", "selected_to_emails", "selected_cc_emails", "all_phones", "selected_phone",
+        "linkedin_org_urls", "linkedin_people_urls", "contact_form_urls", "contact_source_urls",
+        "best_contact_route", "contact_confidence", "contact_confidence_reason",
+        "email_subject", "email_body", "linkedin_message", "website_detail", "reviewer_line",
+        "outreach_locked", "manual_review_needed", "query_mode", "queries_used", "contact_generated_at",
+        "outreach_template_name",
+    }
     updated = None
     for row in rows:
         if (tracker_id and row.get("tracker_id") == tracker_id) or (ngo_ref and row.get("ngo_ref") == ngo_ref):
@@ -7567,6 +8566,134 @@ def contact_tracker_remove(payload: dict | None = None):
     _workspace_log(region, "tracker_row_removed", {"removed_count": removed})
     _undo_snapshot_after("contact_tracker_remove", f"Contact Tracker remove: {removed} row(s)", region, paths, undo_before)
     return _json(True, removed_count=removed, count=len(kept), summary=_contact_summary(kept))
+
+
+
+
+@app.post("/contact-tracker/import-csv")
+async def contact_tracker_import_csv(region: str = "Karnataka", file: UploadFile = File(...)):
+    raw = await file.read()
+    if len(raw or b"") > int(os.environ.get("CONTACT_IMPORT_MAX_BYTES", "6000000")):
+        return _json(False, status_code=400, error="CSV is too large")
+    text = raw.decode("utf-8-sig", errors="replace")
+    incoming = list(csv.DictReader(text.splitlines()))
+    if not incoming:
+        return _json(False, status_code=400, error="No rows found in CSV")
+    paths = [_contact_tracker_path(region)]
+    undo_before = _undo_snapshot_before(paths)
+    rows = _read_contact_tracker(region)
+    by_id = {str(r.get("tracker_id") or "").strip(): r for r in rows if str(r.get("tracker_id") or "").strip()}
+    by_name = {_normalise_lead_name(r.get("ngo_name") or ""): r for r in rows if _normalise_lead_name(r.get("ngo_name") or "")}
+    aliases = {re.sub(r"[^a-z0-9]+", "_", h.lower()).strip("_"): h for h in CONTACT_TRACKER_HEADERS}
+    aliases.update({
+        # Minimum initial upload headers
+        "ngo": "ngo_name", "ngo_name": "ngo_name", "ngo_name_input": "ngo_name", "name": "ngo_name", "organization": "ngo_name", "organisation": "ngo_name",
+        "category": "final_bucket", "bucket": "final_bucket", "final_category": "final_bucket", "outreach_category": "final_bucket",
+        "rating": "pm_rating", "review_rating": "pm_rating", "pm_rating": "pm_rating",
+        "pm": "pm_reviewer", "reviewer": "pm_reviewer", "pm_reviewer": "pm_reviewer", "reviewed_by": "pm_reviewer",
+        "reviewer_note": "pm_comment", "review_note": "pm_comment", "pm_note": "pm_comment", "pm_comment": "pm_comment", "comments": "pm_comment",
+        "website_url": "website", "official_website": "website",
+        "poc": "poc_name", "poc_name": "poc_name", "contact_name": "poc_name",
+        "contact_number": "contact_number", "phone_number": "contact_number",
+        "owner": "outreach_owner", "outreach_owner": "outreach_owner",
+        # Edited/exported tracker headers
+        "best_email": "selected_to_emails", "primary_email": "selected_to_emails", "to_emails": "selected_to_emails",
+        "cc_emails": "selected_cc_emails", "backup_email": "selected_cc_emails",
+        "emails_found": "all_emails", "all_emails_found": "all_emails",
+        "phone": "selected_phone", "phones_found": "all_phones",
+        "linkedin": "linkedin_org_urls", "linkedin_org": "linkedin_org_urls", "linkedin_people": "linkedin_people_urls",
+        "subject": "email_subject", "body": "email_body", "email": "email_body",
+        "linkedin_text": "linkedin_message", "linkedin_message": "linkedin_message",
+        "confidence": "contact_confidence", "status": "contact_status",
+    })
+    updated = 0
+    appended = 0
+    now_s = time.strftime("%Y-%m-%d %H:%M:%S")
+    allowed = set(CONTACT_TRACKER_HEADERS) - {"created_at"}
+    for raw_row in incoming:
+        mapped = {}
+        for k, v in (raw_row or {}).items():
+            kk = re.sub(r"[^a-z0-9]+", "_", str(k or "").lower()).strip("_")
+            field = aliases.get(kk)
+            if field in allowed:
+                mapped[field] = str(v or "")
+        target = None
+        tid = str(mapped.get("tracker_id") or "").strip()
+        if tid and tid in by_id:
+            target = by_id[tid]
+        if target is None:
+            nm = _normalise_lead_name(mapped.get("ngo_name") or raw_row.get("NGO Name") or raw_row.get("NGO") or "")
+            if nm and nm in by_name:
+                target = by_name[nm]
+        if target is None:
+            target = {h: "" for h in CONTACT_TRACKER_HEADERS}
+            target.update(mapped)
+            target["tracker_id"] = target.get("tracker_id") or uuid.uuid4().hex[:12]
+            target["region"] = region
+            target["contact_status"] = target.get("contact_status") or "not_started"
+            target["created_at"] = now_s
+            rows.append(target)
+            by_id[target["tracker_id"]] = target
+            if _normalise_lead_name(target.get("ngo_name") or ""):
+                by_name[_normalise_lead_name(target.get("ngo_name") or "")] = target
+            appended += 1
+        for k, v in mapped.items():
+            if k in allowed:
+                target[k] = v
+        # For initial uploads, keep input lightweight but still compatible with tracker/generation.
+        if not target.get("ngo_ref") and target.get("ngo_name"):
+            target["ngo_ref"] = _normalise_lead_name(target.get("ngo_name") or "") or target.get("ngo_name")
+        if not target.get("contact_status"):
+            target["contact_status"] = "not_started"
+        if target.get("contact_number") and not target.get("selected_phone"):
+            target["selected_phone"] = target.get("contact_number")
+        if target.get("contact_number") and not target.get("all_phones"):
+            target["all_phones"] = target.get("contact_number")
+        target["updated_at"] = now_s
+        updated += 1
+    _write_contact_tracker(region, rows)
+    _workspace_log(region, "contact_tracker_csv_imported", {"updated_count": updated, "appended_count": appended})
+    _undo_snapshot_after("contact_tracker_import_csv", f"Contact Tracker CSV import: {updated} row(s)", region, paths, undo_before)
+    return _json(True, updated_count=updated, appended_count=appended, count=len(rows), summary=_contact_summary(rows))
+
+
+@app.get("/contact-tracker/sample-input.csv")
+def contact_tracker_sample_input():
+    import io
+    headers = [
+        "NGO Name", "Category", "Rating", "PM Reviewer", "Reviewer Note",
+        "Website", "POC Name", "Contact Number", "Outreach Owner"
+    ]
+    sample_rows = [
+        {
+            "NGO Name": "Example Education Trust",
+            "Category": "Residential school / long-term education pathway",
+            "Rating": "4",
+            "PM Reviewer": "Avika",
+            "Reviewer Note": "Strong residential education model; food support likely relevant.",
+            "Website": "",
+            "POC Name": "",
+            "Contact Number": "",
+            "Outreach Owner": "",
+        },
+        {
+            "NGO Name": "Example Children Foundation",
+            "Category": "Full-day school / low-income education",
+            "Rating": "3",
+            "PM Reviewer": "Ipshita",
+            "Reviewer Note": "Clear child focus and education pathway; needs contact validation.",
+            "Website": "",
+            "POC Name": "",
+            "Contact Number": "",
+            "Outreach Owner": "",
+        },
+    ]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=headers)
+    writer.writeheader()
+    for row in sample_rows:
+        writer.writerow(row)
+    return Response(content=buf.getvalue(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": "attachment; filename=dfp2_contact_supporter_sample_input.csv"})
 
 
 @app.get("/contact-tracker/export.csv")
