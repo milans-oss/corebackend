@@ -51,7 +51,136 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 APP_NAME = "DFP 2.0 Backend"
-RUNS_DIR = Path(os.environ.get("RUNS_DIR", "runs")).resolve()
+
+# -----------------------------------------------------------------------------
+# Persistent storage discovery / recovery
+# -----------------------------------------------------------------------------
+# A Railway redeploy must keep reading the same mounted run directory. Earlier
+# deployments could silently fall back to a fresh relative ``runs`` directory
+# when RUNS_DIR was absent or pointed at the wrong mount. That made the UI show
+# the three demo tasks for every PM even though the real workstream file still
+# existed on the attached volume. Resolve the most credible existing state before
+# any defaults are created. Set RUNS_DIR_STRICT=true to disable auto-discovery.
+RUNS_DIR_REQUESTED = Path(os.environ.get("RUNS_DIR", "runs")).expanduser().resolve()
+RUNS_DIR_STRICT = str(os.environ.get("RUNS_DIR_STRICT", "")).strip().lower() in {"1", "true", "yes", "on"}
+
+def _candidate_runs_dirs() -> list[Path]:
+    raw = [
+        RUNS_DIR_REQUESTED,
+        Path("/data/runs"),
+        Path("/data"),
+        Path("/tmp/dfp2-runs"),
+        Path("/app/runs"),
+        Path("/app/data/runs"),
+        Path.cwd() / "runs",
+        Path(__file__).resolve().parent / "runs",
+    ]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for item in raw:
+        try:
+            resolved = item.expanduser().resolve()
+        except Exception:
+            continue
+        key = str(resolved)
+        if key not in seen:
+            seen.add(key)
+            out.append(resolved)
+    return out
+
+def _workstream_file_score(path: Path) -> tuple[int, dict]:
+    details = {"exists": False, "tasks": 0, "responses": 0, "pm_count": 0, "bytes": 0}
+    try:
+        if not path.exists() or not path.is_file():
+            return 0, details
+        details["exists"] = True
+        details["bytes"] = path.stat().st_size
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        pms = payload.get("pms") if isinstance(payload, dict) else {}
+        if not isinstance(pms, dict):
+            pms = {}
+        tasks = 0
+        responses = 0
+        for pm in pms.values():
+            if not isinstance(pm, dict):
+                continue
+            tasks += len(pm.get("tasks") or []) if isinstance(pm.get("tasks"), list) else 0
+            responses += len(pm.get("responses") or {}) if isinstance(pm.get("responses"), dict) else 0
+        details.update({"tasks": tasks, "responses": responses, "pm_count": len(pms)})
+        # Responses are the strongest proof of real state; large task sets and
+        # sizeable files are secondary signals. A fresh demo scaffold has 21
+        # tasks and zero responses, so a historical ranking file wins clearly.
+        score = 100000 + responses * 10000 + tasks * 100 + min(details["bytes"] // 1024, 50000)
+        return int(score), details
+    except Exception:
+        return 1 if path.exists() else 0, details
+
+def _workstream_payload_score(payload: dict) -> tuple[int, dict]:
+    details = {"tasks": 0, "responses": 0, "pm_count": 0, "submitted": 0}
+    if not isinstance(payload, dict):
+        return 0, details
+    pms = payload.get("pms")
+    if not isinstance(pms, dict):
+        return 0, details
+    tasks = 0
+    responses = 0
+    submitted = 0
+    for pm in pms.values():
+        if not isinstance(pm, dict):
+            continue
+        pm_tasks = pm.get("tasks") if isinstance(pm.get("tasks"), list) else []
+        pm_responses = pm.get("responses") if isinstance(pm.get("responses"), dict) else {}
+        tasks += len(pm_tasks)
+        responses += len(pm_responses)
+        submitted += sum(1 for row in pm_responses.values() if isinstance(row, dict) and row.get("submitted"))
+    details.update({"tasks": tasks, "responses": responses, "pm_count": len(pms), "submitted": submitted})
+    if not pms:
+        return 0, details
+    # Submitted responses are the strongest proof of real historical state.
+    score = 100000 + submitted * 20000 + responses * 10000 + tasks * 100
+    return int(score), details
+
+
+def _runs_dir_score(path: Path) -> tuple[int, dict]:
+    info = {"path": str(path), "exists": False, "workstream": {}, "workspace_files": 0, "total_files": 0}
+    try:
+        if not path.exists() or not path.is_dir():
+            return 0, info
+        info["exists"] = True
+        ws_score, ws_info = _workstream_file_score(path / "workstream_data.json")
+        info["workstream"] = ws_info
+        workspace_files = 0
+        workspaces = path / "workspaces"
+        if workspaces.exists():
+            try:
+                workspace_files = sum(1 for x in workspaces.rglob("*") if x.is_file())
+            except Exception:
+                workspace_files = 0
+        info["workspace_files"] = workspace_files
+        try:
+            info["total_files"] = sum(1 for x in path.iterdir() if x.is_file())
+        except Exception:
+            pass
+        return ws_score + workspace_files * 50 + info["total_files"], info
+    except Exception:
+        return 0, info
+
+RUNS_DIR_CANDIDATE_INFO: list[dict] = []
+RUNS_DIR = RUNS_DIR_REQUESTED
+if not RUNS_DIR_STRICT:
+    scored: list[tuple[int, Path, dict]] = []
+    for candidate in _candidate_runs_dirs():
+        score, info = _runs_dir_score(candidate)
+        info["score"] = score
+        RUNS_DIR_CANDIDATE_INFO.append(info)
+        scored.append((score, candidate, info))
+    best_score, best_path, _ = max(scored, key=lambda item: item[0]) if scored else (0, RUNS_DIR_REQUESTED, {})
+    requested_score = next((score for score, path, _ in scored if path == RUNS_DIR_REQUESTED), 0)
+    # Switch only when another directory contains materially stronger state.
+    if best_path != RUNS_DIR_REQUESTED and best_score > max(requested_score + 1000, 100000):
+        RUNS_DIR = best_path
+RUNS_DIR_RECOVERED = RUNS_DIR != RUNS_DIR_REQUESTED
+
 ENGINE_FILE = Path(__file__).resolve().parent / "engine" / "dfp2_engine_safe_v5_live_status.py"
 MAX_ROWS_PER_RUN = int(os.environ.get("MAX_ROWS_PER_RUN", "1000"))
 RAPID_ROWS_LIMIT = int(os.environ.get("RAPID_ROWS_LIMIT", "20"))
@@ -869,11 +998,99 @@ def health():
         "ok": True,
         "service": APP_NAME,
         "runs_dir": str(RUNS_DIR),
+        "runs_dir_requested": str(RUNS_DIR_REQUESTED),
+        "runs_dir_auto_recovered": RUNS_DIR_RECOVERED,
+        "runs_dir_strict": RUNS_DIR_STRICT,
         "engine_file_exists": ENGINE_FILE.exists(),
         "active_runs": _active_run_ids(),
         "jobs_dir": str(JOBS_DIR),
         "recent_jobs": len(_job_records(limit=500)),
     }
+
+
+@app.get("/storage/diagnostics")
+def storage_diagnostics():
+    active_score, active_info = _runs_dir_score(RUNS_DIR)
+    return {
+        "ok": True,
+        "active_runs_dir": str(RUNS_DIR),
+        "requested_runs_dir": str(RUNS_DIR_REQUESTED),
+        "auto_recovered": RUNS_DIR_RECOVERED,
+        "strict_mode": RUNS_DIR_STRICT,
+        "active_score": active_score,
+        "active": active_info,
+        "candidates": RUNS_DIR_CANDIDATE_INFO,
+        "message": (
+            "Existing persistent state was recovered from a stronger run directory."
+            if RUNS_DIR_RECOVERED
+            else "Using the requested run directory."
+        ),
+    }
+
+
+@app.get("/storage/workstream-diagnostics")
+def workstream_storage_diagnostics():
+    data = _read_workstream_payload()
+    score, details = _workstream_payload_score(data)
+    per_pm = {}
+    for name, pm in (data.get("pms") or {}).items():
+        if not isinstance(pm, dict):
+            continue
+        tasks = pm.get("tasks") if isinstance(pm.get("tasks"), list) else []
+        responses = pm.get("responses") if isinstance(pm.get("responses"), dict) else {}
+        submitted = sum(1 for row in responses.values() if isinstance(row, dict) and row.get("submitted"))
+        per_pm[name] = {"tasks": len(tasks), "responses": len(responses), "submitted": submitted}
+    return {
+        "ok": True,
+        "workstream_file": str(WORKSTREAM_DATA_FILE),
+        "is_demo_scaffold": _is_default_workstream_scaffold(data),
+        "score": score,
+        "totals": details,
+        "per_pm": per_pm,
+        "storage_warning": data.get("_storage_warning", ""),
+        "recovered_from": data.get("_storage_recovered_from", ""),
+    }
+
+
+@app.post("/storage/recover-workstream")
+def recover_workstream(payload: dict | None = None):
+    payload = payload or {}
+    try:
+        _workstream_check_admin(payload)
+    except HTTPException as exc:
+        return _json(False, status_code=exc.status_code, error=str(exc.detail))
+
+    force = bool(payload.get("force"))
+    source_url = str(payload.get("source_url") or payload.get("source_base_url") or "").strip()
+    inline = payload.get("workstream_data")
+    try:
+        if inline is not None:
+            candidate = _normalise_workstream_source_payload(inline)
+            result = _write_recovered_workstream(candidate, "inline_payload", force=force)
+        elif source_url:
+            if not source_url.rstrip("/").endswith("/workstream"):
+                source_url = source_url.rstrip("/") + "/workstream"
+            source_url = _validate_public_http_url(source_url)
+            response = requests.get(source_url, timeout=25, headers={"User-Agent": "DFP2-Core-Recovery/1.0"})
+            response.raise_for_status()
+            candidate = _normalise_workstream_source_payload(response.json())
+            result = _write_recovered_workstream(candidate, source_url, force=force)
+        else:
+            return _json(False, status_code=400, error="Provide source_url/source_base_url or workstream_data")
+    except Exception as exc:
+        return _json(False, status_code=400, error=str(exc)[:500])
+
+    current = _read_workstream_payload()
+    _, details = _workstream_payload_score(current)
+    per_pm = {}
+    for name, pm in (current.get("pms") or {}).items():
+        tasks = pm.get("tasks") if isinstance(pm, dict) and isinstance(pm.get("tasks"), list) else []
+        responses = pm.get("responses") if isinstance(pm, dict) and isinstance(pm.get("responses"), dict) else {}
+        per_pm[name] = {
+            "tasks": len(tasks),
+            "submitted": sum(1 for row in responses.values() if isinstance(row, dict) and row.get("submitted")),
+        }
+    return _json(True, **result, totals=details, per_pm=per_pm)
 
 
 @app.get("/jobs")
@@ -5622,9 +5839,159 @@ def _default_workstream_payload():
     }
 
 
+def _is_default_workstream_scaffold(data: dict) -> bool:
+    try:
+        pms = data.get("pms") if isinstance(data, dict) else {}
+        if not isinstance(pms, dict) or not pms:
+            return True
+        total_tasks = 0
+        total_responses = 0
+        for name, pm in pms.items():
+            if not isinstance(pm, dict):
+                continue
+            tasks = pm.get("tasks") if isinstance(pm.get("tasks"), list) else []
+            responses = pm.get("responses") if isinstance(pm.get("responses"), dict) else {}
+            total_tasks += len(tasks)
+            total_responses += len(responses)
+        # The bundled demo state is 3 tasks for each PM and no responses.
+        return total_responses == 0 and total_tasks <= len(WORKSTREAM_PM_NAMES) * 3
+    except Exception:
+        return True
+
+def _recover_workstream_file_if_needed() -> dict:
+    active_data = None
+    active_score = 0
+    if WORKSTREAM_DATA_FILE.exists():
+        try:
+            active_data = json.loads(WORKSTREAM_DATA_FILE.read_text(encoding="utf-8"))
+            active_score, _ = _workstream_file_score(WORKSTREAM_DATA_FILE)
+        except Exception:
+            active_data = None
+    should_search = active_data is None or _is_default_workstream_scaffold(active_data)
+    if not should_search:
+        return {"recovered": False, "source": "", "active_score": active_score}
+
+    candidates: list[tuple[int, Path]] = []
+    for root in _candidate_runs_dirs():
+        path = root / "workstream_data.json"
+        if path == WORKSTREAM_DATA_FILE:
+            continue
+        score, _ = _workstream_file_score(path)
+        if score:
+            candidates.append((score, path))
+    if not candidates:
+        return {"recovered": False, "source": "", "active_score": active_score}
+    best_score, best_path = max(candidates, key=lambda item: item[0])
+    # Never replace a real active file with something weaker.
+    if best_score <= active_score + 1000:
+        return {"recovered": False, "source": "", "active_score": active_score}
+    try:
+        recovered_text = best_path.read_text(encoding="utf-8")
+        recovered_data = json.loads(recovered_text)
+        if not isinstance(recovered_data, dict) or _is_default_workstream_scaffold(recovered_data):
+            return {"recovered": False, "source": "", "active_score": active_score}
+        if WORKSTREAM_DATA_FILE.exists():
+            backup = WORKSTREAM_DATA_FILE.with_name(
+                f"workstream_data.default-backup-{time.strftime('%Y%m%d_%H%M%S')}.json"
+            )
+            try:
+                shutil.copy2(WORKSTREAM_DATA_FILE, backup)
+            except Exception:
+                pass
+        _atomic_write_text(WORKSTREAM_DATA_FILE, recovered_text, encoding="utf-8")
+        log_path = RUNS_DIR / "storage_recovery_log.jsonl"
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "type": "workstream_recovery",
+                "from": str(best_path),
+                "to": str(WORKSTREAM_DATA_FILE),
+                "previous_score": active_score,
+                "recovered_score": best_score,
+            }, ensure_ascii=False) + "\n")
+        return {"recovered": True, "source": str(best_path), "active_score": best_score}
+    except Exception as exc:
+        return {"recovered": False, "source": "", "active_score": active_score, "error": str(exc)[:300]}
+
+def _normalise_workstream_source_payload(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("Source response is not a JSON object")
+    # Existing backend /workstream responses use {ok: true, data: {...}}.
+    candidate = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+    if not isinstance(candidate, dict) or not isinstance(candidate.get("pms"), dict):
+        raise ValueError("Source does not contain a valid workstream payload")
+    score, details = _workstream_payload_score(candidate)
+    if details.get("tasks", 0) <= 0:
+        raise ValueError("Source workstream has no PM tasks")
+    return candidate
+
+
+def _backup_active_workstream(label: str = "before-recovery") -> str:
+    if not WORKSTREAM_DATA_FILE.exists():
+        return ""
+    backup = WORKSTREAM_DATA_FILE.with_name(
+        f"workstream_data.{label}-{time.strftime('%Y%m%d_%H%M%S')}.json"
+    )
+    try:
+        shutil.copy2(WORKSTREAM_DATA_FILE, backup)
+        return str(backup)
+    except Exception:
+        return ""
+
+
+def _write_recovered_workstream(candidate: dict, source: str, force: bool = False) -> dict:
+    source_score, source_info = _workstream_payload_score(candidate)
+    active = {}
+    active_score = 0
+    active_info = {"tasks": 0, "responses": 0, "pm_count": 0, "submitted": 0}
+    if WORKSTREAM_DATA_FILE.exists():
+        try:
+            active = json.loads(WORKSTREAM_DATA_FILE.read_text(encoding="utf-8"))
+            active_score, active_info = _workstream_payload_score(active)
+        except Exception:
+            active = {}
+    if not force and source_score <= active_score and not _is_default_workstream_scaffold(active):
+        return {
+            "recovered": False,
+            "reason": "source_not_stronger",
+            "source_score": source_score,
+            "active_score": active_score,
+            "source_info": source_info,
+            "active_info": active_info,
+        }
+    backup = _backup_active_workstream("before-remote-recovery")
+    _atomic_write_text(WORKSTREAM_DATA_FILE, json.dumps(candidate, ensure_ascii=False, indent=2), encoding="utf-8")
+    log_path = RUNS_DIR / "storage_recovery_log.jsonl"
+    try:
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "type": "workstream_remote_recovery",
+                "source": source,
+                "to": str(WORKSTREAM_DATA_FILE),
+                "backup": backup,
+                "previous_score": active_score,
+                "recovered_score": source_score,
+                "source_info": source_info,
+            }, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+    return {
+        "recovered": True,
+        "source": source,
+        "backup": backup,
+        "source_score": source_score,
+        "previous_score": active_score,
+        "source_info": source_info,
+        "active_info": active_info,
+    }
+
+
 def _read_workstream_payload():
+    recovery = _recover_workstream_file_if_needed()
     if not WORKSTREAM_DATA_FILE.exists():
         data = _default_workstream_payload()
+        data["_storage_warning"] = "No historical workstream file was found in any known persistent run directory; showing the demo scaffold."
         _atomic_write_text(WORKSTREAM_DATA_FILE, json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         return data
     try:
@@ -5633,6 +6000,9 @@ def _read_workstream_payload():
             raise ValueError("workstream data is not an object")
     except Exception:
         data = _default_workstream_payload()
+        data["_storage_warning"] = "The workstream file could not be read; showing the demo scaffold without overwriting the unreadable source."
+    if recovery.get("recovered"):
+        data["_storage_recovered_from"] = recovery.get("source")
     data.setdefault("review_rules", DEFAULT_WORKSTREAM_RULES)
     data.setdefault("pms", {})
     data.setdefault("global_log", [])
@@ -6753,6 +7123,74 @@ def _lead_one_line(row: dict) -> str:
     return _coalesce(row.get("one_line_understanding"), _first_sentence(row.get("evidence_summary") or row.get("background_summary") or row.get("notes") or row.get("reviewer_comments") or ""), "Potential DFP lead; review context before ranking.")
 
 
+def _archive_match_keys(row: dict) -> set[str]:
+    """Stable cross-version keys used to join Lead Pool rows to old PM tasks.
+
+    Legacy Human Leads did not always preserve ``lead_id`` when they were sent
+    to PM shortlisting.  Matching only on ``ngo_ref`` therefore under-counted
+    the archive.  We retain multiple conservative keys so an old task can still
+    be linked through name or official-domain continuity.
+    """
+    keys: set[str] = set()
+    lead_id = str(row.get("lead_id") or "").strip()
+    if lead_id:
+        keys.add(f"lead:{lead_id}")
+    ngo_ref = str(row.get("ngo_ref") or "").strip()
+    if ngo_ref:
+        keys.add(f"ref:{ngo_ref}")
+    name = _normalise_lead_name(row.get("ngo_name") or row.get("name") or "")
+    if name:
+        keys.add(f"name:{name}")
+    site = str(row.get("website") or row.get("url") or "").strip()
+    if site:
+        try:
+            domain = urlparse(site if site.startswith(("http://", "https://")) else "https://" + site).netloc.lower().replace("www.", "")
+            if domain:
+                keys.add(f"domain:{domain}")
+        except Exception:
+            pass
+    return keys
+
+
+def _is_human_referral_record(row: dict) -> bool:
+    """Recognise current and legacy Human Lead metadata without mutating it."""
+    if str(row.get("referred_by") or row.get("referral_source") or row.get("referral_poc") or "").strip():
+        return True
+    fields = (
+        "source_tag", "source_type", "source_mix", "source", "module",
+        "batch_id", "background", "background_summary", "notes",
+        "reviewer_comments", "curation_comment", "shortlisting_comment",
+        "one_line_understanding",
+    )
+    text = " ".join(str(row.get(field) or "") for field in fields).lower()
+    markers = (
+        "human referral", "human lead", "human-lead", "human_lead",
+        "referred by:", "referral source", "google form", "form submission",
+        "regional connector",
+    )
+    return any(marker in text for marker in markers)
+
+
+def _archive_reached_shortlisting(lead: dict, ranked: dict | None = None) -> bool:
+    """Return True when a Human Lead reached, or was explicitly approved for, PM review."""
+    if ranked:
+        return True
+    ranking_status = str(lead.get("ranking_status") or "").strip().lower()
+    if ranking_status not in {"", "not sent", "new", "not_sent"}:
+        return True
+    curation_status = str(lead.get("curation_status") or "").strip().lower()
+    if curation_status in {
+        "already_rated", "sent_to_ranking", "sent to ranking", "finalized",
+        "approved_with_comment", "approved", "shortlisted",
+    }:
+        return True
+    # Older imports often retained only this boolean and the comment/source tag;
+    # the later ranking_status field did not exist yet.
+    if _truthy(lead.get("send_for_shortlisting") or lead.get("send_for_approval")):
+        return True
+    return bool(str(lead.get("approved_at") or "").strip())
+
+
 @app.get("/workspace/{region}/lead-pool")
 def workspace_lead_pool(region: str):
     rows = _read_lead_pool(region)
@@ -6763,21 +7201,35 @@ def workspace_lead_pool(region: str):
 def workspace_human_leads_archive(region: str, limit: int = 1000):
     """Persistent archive of Human Referral rows that reached PM shortlisting.
 
-    It combines Lead Pool memory with old workstream tasks, so a referral remains
-    visible even after it has been assigned, rated, or marked as already rated.
+    The archive joins Lead Pool memory to both current and legacy PM tasks using
+    lead ID, canonical name and official domain.  Older Human Leads often lost
+    source fields or lead IDs when assigned, so relying only on ``source_mix``
+    materially under-counted the archive.
     """
     limit = max(1, min(int(limit or 1000), 5000))
     lead_rows = _read_lead_pool(region)
     data = _read_workstream_payload()
+    task_rows = [
+        row for row in _workstream_review_candidates(data)
+        if str(row.get("task_type") or "shortlisting").strip().lower()
+        not in {"ngo_details", "details", "human_lead_details"}
+    ]
 
-    ranking_by_lead: dict[str, dict] = {}
-    ranking_by_ref: dict[str, dict] = {}
+    # Human status can live on either side of the historical join.  Build the
+    # Lead Pool key set first so an old PM task with stripped metadata is still
+    # recognised as a Human Lead.
+    human_lead_keys: set[str] = set()
+    for lead in lead_rows:
+        if _is_human_referral_record(lead):
+            human_lead_keys.update(_archive_match_keys(lead))
+
+    ranking_by_key: dict[str, dict] = {}
     human_tasks: list[dict] = []
-    for row in _workstream_review_candidates(data):
-        source_text = " ".join([
-            str(row.get("source_mix") or ""),
-            str(row.get("referred_by") or ""),
-        ]).lower()
+
+    def task_priority(item: dict) -> tuple[int, str]:
+        return (1 if item.get("archive_status") == "Rated" else 0, str(item.get("submitted_at") or ""))
+
+    for row in task_rows:
         item = {
             "lead_id": row.get("lead_id") or "",
             "ngo_ref": row.get("ngo_ref") or _ranking_ngo_ref(row),
@@ -6787,64 +7239,104 @@ def workspace_human_leads_archive(region: str, limit: int = 1000):
             "pm_comment": row.get("comment") or "",
             "submitted_at": row.get("submitted_at") or "",
             "archive_status": "Rated" if row.get("submitted") else "In PM Shortlisting",
-            "source_mix": row.get("source_mix") or "",
+            "source_mix": row.get("source_mix") or row.get("source_type") or "",
+            "source_tag": row.get("source_tag") or "",
+            "source_type": row.get("source_type") or "",
             "referred_by": row.get("referred_by") or "",
+            "shortlisting_comment": row.get("shortlisting_comment") or "",
+            "background": row.get("background") or "",
+            "batch_id": row.get("batch_id") or "",
         }
-        if item["lead_id"]:
-            ranking_by_lead[str(item["lead_id"])] = item
-        ranking_by_ref[str(item["ngo_ref"])] = item
-        if "human" in source_text or "referral" in source_text:
+        keys = _archive_match_keys(item)
+        for key in keys:
+            existing = ranking_by_key.get(key)
+            if existing is None or task_priority(item) > task_priority(existing):
+                ranking_by_key[key] = item
+        if _is_human_referral_record(item) or bool(keys & human_lead_keys):
             human_tasks.append(item)
 
     archived: dict[str, dict] = {}
+    archived_keys: set[str] = set()
+
     for lead in lead_rows:
-        source_text = " ".join([
-            str(lead.get("source_type") or ""),
-            str(lead.get("source_mix") or ""),
-            str(lead.get("source_tag") or ""),
-        ]).lower()
-        is_human = "human" in source_text or "referral" in source_text or bool(str(lead.get("referred_by") or "").strip())
+        keys = _archive_match_keys(lead)
+        ranked_candidates = [ranking_by_key[key] for key in keys if key in ranking_by_key]
+        ranked = max(ranked_candidates, key=task_priority) if ranked_candidates else {}
+        is_human = _is_human_referral_record(lead) or _is_human_referral_record(ranked)
         if not is_human:
             continue
-        ref = _ranking_ngo_ref(lead)
-        ranked = ranking_by_lead.get(str(lead.get("lead_id") or "")) or ranking_by_ref.get(ref) or {}
-        ranking_status = str(lead.get("ranking_status") or "").strip()
-        curation_status = str(lead.get("curation_status") or "").strip().lower()
-        reached_shortlisting = bool(ranked) or ranking_status.lower() not in {"", "not sent", "new"} or curation_status in {"already_rated", "sent_to_ranking", "finalized"}
-        if not reached_shortlisting:
+        if not _archive_reached_shortlisting(lead, ranked):
             continue
-        archive_status = ranked.get("archive_status") or ranking_status or "Sent to PM Shortlisting"
+
+        ref = _ranking_ngo_ref(lead)
+        ranking_status = str(lead.get("ranking_status") or "").strip()
+        if ranked:
+            archive_status = ranked.get("archive_status") or ranking_status or "In PM Shortlisting"
+            archive_basis = "matched_pm_task"
+        elif ranking_status and ranking_status.lower() not in {"not sent", "new"}:
+            archive_status = ranking_status
+            archive_basis = "legacy_ranking_status"
+        elif _truthy(lead.get("send_for_shortlisting") or lead.get("send_for_approval")):
+            archive_status = "Approved for PM Shortlisting"
+            archive_basis = "legacy_send_for_shortlisting"
+        else:
+            archive_status = "Approved for PM Shortlisting"
+            archive_basis = "legacy_approval_metadata"
+
         row = dict(lead)
         row.update({
             "ngo_ref": ref,
             "archive_status": archive_status,
+            "archive_basis": archive_basis,
             "pm_rating": ranked.get("pm_rating") or "",
             "pm_comment": ranked.get("pm_comment") or "",
             "submitted_at": ranked.get("submitted_at") or "",
-            "sent_for_shortlisting_at": lead.get("approved_at") or lead.get("decided_at") or lead.get("updated_at") or "",
+            "source_mix": lead.get("source_mix") or ranked.get("source_mix") or lead.get("source_type") or "Human Referral",
+            "source_tag": lead.get("source_tag") or ranked.get("source_tag") or "Human Referral",
+            "referred_by": lead.get("referred_by") or ranked.get("referred_by") or "",
+            "shortlisting_comment": lead.get("shortlisting_comment") or ranked.get("shortlisting_comment") or ranked.get("pm_comment") or "",
+            "sent_for_shortlisting_at": lead.get("approved_at") or lead.get("decided_at") or ranked.get("submitted_at") or lead.get("updated_at") or "",
         })
         archived[ref] = row
+        archived_keys.update(keys)
+        archived_keys.update(_archive_match_keys(row))
 
-    # Backfill referral tasks that pre-date Lead Pool or whose Lead Pool row was
-    # removed. This is the critical part that keeps the old Human Leads visible.
+    # Backfill Human Referral tasks that pre-date Lead Pool, were later removed,
+    # or no longer share the same lead ID.  Cross-key deduplication prevents the
+    # same NGO appearing twice when one side uses lead_id and the other uses name.
     for task in human_tasks:
-        ref = str(task.get("ngo_ref") or "")
-        if ref in archived:
+        task_keys = _archive_match_keys(task)
+        if task_keys & archived_keys:
             continue
+        ref = str(task.get("ngo_ref") or _ranking_ngo_ref(task))
         archived[ref] = {
             **task,
             "district": "",
-            "source_type": task.get("source_mix") or "Human Referral",
-            "source_tag": "Human Referral",
-            "shortlisting_comment": task.get("pm_comment") or "",
+            "source_type": task.get("source_type") or task.get("source_mix") or "Human Referral",
+            "source_mix": task.get("source_mix") or task.get("source_type") or "Human Referral",
+            "source_tag": task.get("source_tag") or "Human Referral",
+            "shortlisting_comment": task.get("shortlisting_comment") or task.get("pm_comment") or "",
             "ranking_status": task.get("archive_status") or "In PM Shortlisting",
+            "archive_basis": "legacy_pm_task",
             "sent_for_shortlisting_at": task.get("submitted_at") or "",
             "updated_at": task.get("submitted_at") or "",
         }
+        archived_keys.update(task_keys)
 
     rows = list(archived.values())
     rows.sort(key=lambda row: str(row.get("submitted_at") or row.get("sent_for_shortlisting_at") or row.get("updated_at") or row.get("created_at") or ""), reverse=True)
-    return _json(True, region=region, count=len(rows), rows=rows[:limit], truncated=len(rows) > limit)
+    return _json(
+        True,
+        region=region,
+        count=len(rows),
+        rows=rows[:limit],
+        truncated=len(rows) > limit,
+        reconstruction={
+            "lead_pool_rows": len(lead_rows),
+            "pm_tasks_scanned": len(task_rows),
+            "legacy_human_tasks_found": len(human_tasks),
+        },
+    )
 
 
 @app.post("/workspace/{region}/lead-pool/import")
@@ -7469,7 +7961,11 @@ def _workstream_review_candidates(data: dict) -> list[dict]:
                 "background": task.get("background") or "",
                 "one_line_understanding": task.get("one_line_understanding") or _first_sentence(task.get("background") or ""),
                 "lead_id": task.get("lead_id") or "",
-                "source_mix": task.get("source_mix") or task.get("source") or "",
+                "source_mix": task.get("source_mix") or task.get("source_type") or task.get("source") or "",
+                "source_type": task.get("source_type") or task.get("source_mix") or task.get("source") or "",
+                "source_tag": task.get("source_tag") or "",
+                "shortlisting_comment": task.get("shortlisting_comment") or "",
+                "batch_id": task.get("batch_id") or "",
                 "contact_number": task.get("contact_number") or response.get("contact_number") or response.get("referral_poc") or "",
                 "referred_by": task.get("referred_by") or response.get("referral_source") or "",
                 "rating": rating,

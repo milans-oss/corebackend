@@ -161,3 +161,87 @@ def test_final_board_contains_only_explicitly_selected_ngos(tmp_path, monkeypatc
     assert board["count"] == 1
     assert [row["ngo_ref"] for row in board["rows"]] == ["lead-401"]
     assert [row["ngo_name"] for row in board["grouped_by_bucket"]["great_ngos"]] == ["Selected Rating Four NGO"]
+
+
+def test_human_archive_recovers_legacy_approved_rows_without_ranking_status(tmp_path, monkeypatch):
+    _configure_storage(tmp_path, monkeypatch)
+    main._write_workstream_payload({"pms": {}})
+    main._write_lead_pool("Karnataka", [{
+        "lead_id": "legacy-human-001",
+        "region": "Karnataka",
+        "ngo_name": "Legacy Form Referral",
+        "website": "https://legacyreferral.org",
+        "source_tag": "Human Referral",
+        "source_type": "Human Referral",
+        "send_for_shortlisting": "TRUE",
+        "shortlisting_comment": "Recommended through the old referral upload",
+        "curation_status": "approved_with_comment",
+        "ranking_status": "Not Sent",
+        "approved_at": "2026-06-01 10:00:00",
+    }])
+
+    archive = _payload(main.workspace_human_leads_archive("Karnataka"))
+    assert archive["count"] == 1
+    row = archive["rows"][0]
+    assert row["ngo_name"] == "Legacy Form Referral"
+    assert row["archive_status"] == "Approved for PM Shortlisting"
+    assert row["archive_basis"] == "legacy_send_for_shortlisting"
+
+
+def test_human_archive_matches_old_task_by_name_when_lead_id_was_not_preserved(tmp_path, monkeypatch):
+    _configure_storage(tmp_path, monkeypatch)
+    main._write_workstream_payload({
+        "pms": {
+            "Reviewer A": {
+                "tasks": [{
+                    # Legacy task: no lead_id and no source fields survived.
+                    "ngo_name": "Regional Children Centre",
+                    "website": "https://regionalchildren.org",
+                    "background": "Older PM assignment",
+                }],
+                "responses": {"0": {"submitted": True, "rank": 4, "reason": "Strong institutional model", "submitted_at": "2026-06-10 11:00:00"}},
+            }
+        }
+    })
+    main._write_lead_pool("Karnataka", [{
+        "lead_id": "human-legacy-002",
+        "region": "Karnataka",
+        "ngo_name": "Regional Children Centre",
+        "website": "https://regionalchildren.org",
+        "source_tag": "Human Referral",
+        "source_type": "Human Referral",
+        "referred_by": "District connector",
+        "send_for_shortlisting": "TRUE",
+        "ranking_status": "Not Sent",
+    }])
+
+    archive = _payload(main.workspace_human_leads_archive("Karnataka"))
+    assert archive["count"] == 1
+    row = archive["rows"][0]
+    assert row["lead_id"] == "human-legacy-002"
+    assert row["archive_status"] == "Rated"
+    assert row["pm_rating"] == 4
+    assert row["archive_basis"] == "matched_pm_task"
+
+
+def test_human_archive_backfills_task_with_referral_marker_even_without_lead_pool(tmp_path, monkeypatch):
+    _configure_storage(tmp_path, monkeypatch)
+    main._write_workstream_payload({
+        "pms": {
+            "Reviewer A": {
+                "tasks": [{
+                    "ngo_name": "Removed Legacy Referral",
+                    "website": "https://removedlegacy.org",
+                    "background": "Human Referral | Referred by: Local network",
+                }],
+                "responses": {},
+            }
+        }
+    })
+
+    archive = _payload(main.workspace_human_leads_archive("Karnataka"))
+    assert archive["count"] == 1
+    row = archive["rows"][0]
+    assert row["ngo_name"] == "Removed Legacy Referral"
+    assert row["archive_status"] == "In PM Shortlisting"
+    assert row["archive_basis"] == "legacy_pm_task"
